@@ -3,7 +3,20 @@ import SwiftUI
 
 struct MainWindowView: View {
     @ObservedObject var store: MacSweepStore
-    @State private var selection: SidebarTab = .scan
+    @State private var selection: SidebarTab = MainWindowView.initialTab()
+
+    private static func initialTab() -> SidebarTab {
+        let args = CommandLine.arguments
+        if let idx = args.firstIndex(of: "--tab"), idx + 1 < args.count {
+            switch args[idx + 1].lowercased() {
+            case "review": return .review
+            case "undo": return .undo
+            case "settings": return .settings
+            default: return .scan
+            }
+        }
+        return .scan
+    }
 
     var body: some View {
         NavigationSplitView {
@@ -252,8 +265,15 @@ struct ScanCleanView: View {
                     .listStyle(.inset)
                 }
             } else {
-                ProgressView("Loading scan...")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 8) {
+                    ProgressView("Scanning your Mac...")
+                    Text("If macOS asks for folder access (Downloads, Desktop, Documents), click Allow so MacSweep can finish scanning.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .padding(20)

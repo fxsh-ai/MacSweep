@@ -7,6 +7,33 @@ struct CLIResult {
     let stderr: String
 }
 
+private final class ProcessRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active: [Process] = []
+
+    func register(_ proc: Process) {
+        lock.lock()
+        active.append(proc)
+        lock.unlock()
+    }
+
+    func unregister(_ proc: Process) {
+        lock.lock()
+        active.removeAll { $0 === proc }
+        lock.unlock()
+    }
+
+    func terminateAll() {
+        lock.lock()
+        let procs = active
+        active.removeAll()
+        lock.unlock()
+        for proc in procs where proc.isRunning {
+            proc.terminate()
+        }
+    }
+}
+
 @MainActor
 final class MacSweepStore: ObservableObject {
     @Published var scanResult: ScanPayload?
@@ -22,6 +49,25 @@ final class MacSweepStore: ObservableObject {
     @Published var bannerIsError: Bool = false
 
     private let decoder = JSONDecoder()
+    private let processRegistry = ProcessRegistry()
+    private var terminateObserver: NSObjectProtocol?
+
+    init() {
+        let registry = processRegistry
+        terminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            registry.terminateAll()
+        }
+    }
+
+    deinit {
+        if let observer = terminateObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     var safeJunkCount: Int { scanResult?.safeJunk.count ?? 0 }
     var organizeCount: Int { scanResult?.organize.count ?? 0 }
@@ -289,7 +335,8 @@ final class MacSweepStore: ObservableObject {
     }
 
     private nonisolated func runCLI(_ args: [String]) async -> CLIResult {
-        await withCheckedContinuation { continuation in
+        let registry = await MainActor.run { self.processRegistry }
+        return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let home = FileManager.default.homeDirectoryForCurrentUser.path
                 let runtimeShare = "\(home)/.local/share/macsweep"
@@ -314,9 +361,11 @@ final class MacSweepStore: ObservableObject {
 
                 do {
                     try proc.run()
+                    registry.register(proc)
                     let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
                     let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
                     proc.waitUntilExit()
+                    registry.unregister(proc)
                     let errStr = String(data: errData, encoding: .utf8) ?? ""
                     continuation.resume(returning: CLIResult(exitCode: proc.terminationStatus, stdout: outData, stderr: errStr))
                 } catch {
