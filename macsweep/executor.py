@@ -206,14 +206,82 @@ def purge_quarantine(
     return results
 
 
+def list_history(store: StateStore) -> List[dict]:
+    """Return all past applied runs newest-first with per-item restorability metadata."""
+    entries = store.read_journal()
+    undone_runs = store.undone_run_ids()
+    restored_pairs = store.restored_sources()
+
+    grouped: dict = {}
+    order: List[str] = []
+    for entry in entries:
+        if entry.status != "applied":
+            continue
+        if entry.run_id not in grouped:
+            grouped[entry.run_id] = []
+            order.append(entry.run_id)
+        grouped[entry.run_id].append(entry)
+
+    runs: List[dict] = []
+    for run_id in reversed(order):
+        run_items = grouped[run_id]
+        items_out: List[dict] = []
+        restorable_count = 0
+        for e in run_items:
+            src_p = Path(e.src)
+            dest_p = Path(e.dest) if e.dest else None
+            was_restored = f"{e.dest}|{e.src}" in restored_pairs
+            dest_exists = bool(dest_p and (dest_p.exists() or dest_p.is_symlink()))
+            src_occupied = src_p.exists() or src_p.is_symlink()
+            can_restore = dest_exists and not src_occupied and not was_restored
+            if can_restore:
+                restorable_count += 1
+            if was_restored:
+                item_state = "restored"
+            elif can_restore:
+                item_state = "restorable"
+            elif not dest_exists:
+                item_state = "purged_or_missing"
+            else:
+                item_state = "path_occupied"
+            items_out.append(
+                {
+                    "src": e.src,
+                    "dest": e.dest,
+                    "action": e.action,
+                    "rule": e.rule,
+                    "reason": e.reason,
+                    "size_bytes": e.size_bytes,
+                    "state": item_state,
+                    "restorable": can_restore,
+                }
+            )
+        runs.append(
+            {
+                "run_id": run_id,
+                "timestamp": run_items[0].timestamp,
+                "total_bytes": sum(e.size_bytes for e in run_items),
+                "item_count": len(run_items),
+                "restorable_count": restorable_count,
+                "undone": run_id in undone_runs or restorable_count == 0,
+                "items": items_out,
+            }
+        )
+    return runs
+
+
 def undo_last_run(
     store: StateStore,
     guard: SafetyGuard,
     dry_run: bool = False,
     now: Optional[float] = None,
+    run_id: Optional[str] = None,
+    only_src: Optional[str] = None,
 ) -> List[JournalEntry]:
-    """Reverse the most recent applied run without overwriting existing files."""
-    last_entries = store.last_run_entries()
+    """Reverse the most recent run, a specific run_id, or a single item by only_src."""
+    last_entries = store.run_entries(run_id) if run_id else store.last_run_entries()
+    if only_src is not None:
+        last_entries = [e for e in last_entries if e.src == only_src]
     if not last_entries:
         return []
 
@@ -244,7 +312,7 @@ def undo_last_run(
             results.append(
                 _undo_record(
                     "skipped",
-                    f"Cannot restore {src.name}: missing from quarantine or destination",
+                    f"Cannot restore {src.name}: no longer in quarantine (may already be in macOS Trash)",
                     "moved item no longer exists at recorded location",
                 )
             )
@@ -274,17 +342,22 @@ def undo_last_run(
             results.append(_undo_record("failed", f"Failed to restore {src.name}", str(exc)))
 
     if not dry_run:
-        marker = JournalEntry(
-            run_id=undo_run_id,
-            timestamp=ts,
-            action="undo_marker",
-            src="",
-            dest=None,
-            rule="undo",
-            reason=f"undo:{target_run_id}",
-            size_bytes=0,
-            status="done",
-        )
-        store.append_journal(results + [marker])
+        to_log = list(results)
+        # Only mark the whole run undone when restoring the entire run (not a single item).
+        if only_src is None:
+            to_log.append(
+                JournalEntry(
+                    run_id=undo_run_id,
+                    timestamp=ts,
+                    action="undo_marker",
+                    src="",
+                    dest=None,
+                    rule="undo",
+                    reason=f"undo:{target_run_id}",
+                    size_bytes=0,
+                    status="done",
+                )
+            )
+        store.append_journal(to_log)
 
     return results

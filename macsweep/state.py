@@ -266,14 +266,29 @@ class StateStore:
                 entries.append(JournalEntry.from_dict(json.loads(stripped)))
         return entries
 
+    def run_entries(self, run_id: str) -> List[JournalEntry]:
+        """Return applied entries for a specific run_id."""
+        return [e for e in self.read_journal() if e.run_id == run_id and e.status == "applied"]
+
+    def undone_run_ids(self) -> Set[str]:
+        return {
+            e.reason.replace("undo:", "")
+            for e in self.read_journal()
+            if e.action == "undo_marker" and e.status == "done"
+        }
+
+    def restored_sources(self) -> Set[str]:
+        """Return original paths restored by individual or full undo operations."""
+        restored: Set[str] = set()
+        for e in self.read_journal():
+            if e.action == "undo" and e.status == "restored" and e.dest:
+                restored.add(f"{e.src}|{e.dest}")
+        return restored
+
     def last_run_entries(self) -> List[JournalEntry]:
         """Return applied entries from the most recent non-undo run."""
         entries = self.read_journal()
-        undone_runs = {
-            e.reason.replace("undo:", "")
-            for e in entries
-            if e.action == "undo_marker" and e.status == "done"
-        }
+        undone_runs = self.undone_run_ids()
         for entry in reversed(entries):
             if entry.action == "undo_marker" or entry.status != "applied":
                 continue

@@ -17,6 +17,15 @@ macsweep separates items into four tiers.
 
 If `~/.local/state/macsweep/launchd.log` logs `Permission denied scanning ~/Downloads` or `~/Desktop`, grant `/usr/bin/python3` access in macOS System Settings under Privacy & Security (Full Disk Access or Files & Folders).
 
+## Native macOS app (menu bar and window)
+
+`./app/build_app.sh --install` compiles a native SwiftUI app and installs it to `~/Applications/MacSweep.app`. It adds a menu bar icon and a full window with four views:
+
+1. **Scan & Clean.** Run manual scans, review counts and byte totals, and quarantine safe junk or organize Downloads with one click.
+2. **Needs Review.** Inspect ambiguous items, optionally click Ask Local Ollama to get conservative read-only advice (MacSweep automatically selects your fastest installed Ollama model), and click Quarantine, Move to Archive, Keep Forever, or Snooze 30d.
+3. **Undo & History.** Restore an entire run or any individual file from quarantine or its organized folder with one click, or move quarantine folders to macOS Trash.
+4. **Auto Upkeep.** Toggle the background `LaunchAgent`, manage permanent keep-forever paths with Finder pickers, check local Ollama models, and view the background log.
+
 ## Commands
 
 ```bash
@@ -25,7 +34,9 @@ macsweep scan --json           # Machine-readable report
 macsweep clean                 # Dry-run of safe junk and Downloads organization
 macsweep clean --apply         # Execute safe junk quarantine and organization moves
 macsweep review                # Interactive triage for ambiguous items
-macsweep undo                  # Reverse the most recent applied run
+macsweep advise                # Ask local Ollama for conservative review advice
+macsweep history               # List past runs and restorable items
+macsweep undo                  # Reverse the most recent applied run (or --run-id / --src)
 macsweep purge                 # Preview quarantine folders ready to move to macOS Trash
 macsweep purge --apply         # Move expired quarantine folders to macOS Trash
 macsweep keep add <path>       # Protect a file or folder forever

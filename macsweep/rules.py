@@ -373,7 +373,7 @@ def scan_loose_clutter(
     """Find stale logs/stray node_modules in Code and unorganized loose items in Home/Desktop."""
     findings: List[Finding] = []
     findings.extend(_scan_code_root_clutter(home, guard, policy, now, warnings))
-    findings.extend(_scan_desktop_empty_dirs(home, guard, policy, now, warnings))
+    findings.extend(_scan_desktop_clutter(home, guard, policy, now, installed_apps or {}, warnings))
     findings.extend(_scan_home_loose_items(home, guard, installed_apps or {}, warnings))
     return findings
 
@@ -430,22 +430,40 @@ def _scan_code_root_clutter(
     return findings
 
 
-def _scan_desktop_empty_dirs(
+def _scan_desktop_clutter(
     home: Path,
     guard: SafetyGuard,
     policy: Policy,
     now: float,
+    installed_apps: Dict[str, AppRecord],
     warnings: List[str],
 ) -> List[Finding]:
     desktop = home / "Desktop"
     if not desktop.is_dir():
         return []
+    installed_bundle_names = {Path(rec.path).name.lower(): Path(rec.path) for rec in installed_apps.values()}
     findings: List[Finding] = []
     for entry in safe_iterdir(desktop, warnings):
         if entry.name.startswith(".") or guard.block_reason(entry) is not None:
             continue
         mtime = safe_mtime(entry)
-        if is_empty_dir(entry) and now - mtime >= policy.empty_dir_min_age_days * 86400:
+        if entry.suffix == ".app" and entry.is_dir():
+            match_path = installed_bundle_names.get(entry.name.lower())
+            if match_path is not None and match_path != entry.resolve():
+                size = measure_path_size(entry)
+                findings.append(
+                    Finding(
+                        path=entry,
+                        tier=ActionTier.REVIEW,
+                        action=ActionKind.REVIEW_ONLY,
+                        suggested_action=ActionKind.TRASH,
+                        rule="duplicate_desktop_app",
+                        reason=f"Duplicate of app already installed at {match_path.parent} ({format_bytes(size)})",
+                        size_bytes=size,
+                        fingerprint=make_fingerprint(entry, size, mtime, rule="duplicate_desktop_app", is_dir=True),
+                    )
+                )
+        elif is_empty_dir(entry) and now - mtime >= policy.empty_dir_min_age_days * 86400:
             findings.append(
                 Finding(
                     path=entry,
