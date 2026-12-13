@@ -1,6 +1,68 @@
 # macsweep
 
-macsweep is a local macOS cleanup and organization CLI written in Python 3 using only the standard library. It never calls `rm -rf`. Removals move into a local quarantine folder (`~/.local/state/macsweep/quarantine`) where `macsweep undo` can restore them for 14 days, then graduate to macOS Trash via `/usr/bin/trash -s`. Empty macOS Trash to reclaim disk space.
+macsweep is a local macOS cleanup and organization app and CLI written in SwiftUI and Python 3 (standard library only). It never calls `rm -rf`. Removals move into a local quarantine folder (`~/.local/state/macsweep/quarantine`) where `macsweep undo` can restore them for 14 days, then graduate to macOS Trash via `/usr/bin/trash -s`. Empty macOS Trash to reclaim disk space.
+
+## Requirements
+
+- macOS 14 (Sonoma) or later.
+- Built for Apple Silicon and Intel Macs (Universal binary in releases, native build from source). Windows and Linux are not supported.
+- Python 3 (`/usr/bin/python3`, included with macOS or Xcode Command Line Tools).
+- Optional: local [Ollama](https://ollama.com) for plain-English Needs Review descriptions.
+
+## Install
+
+### One-line install (recommended)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/fxsh-ai/MacSweep/main/install.sh | bash
+open ~/Applications/MacSweep.app
+```
+
+This downloads the latest GitHub Release zip to `~/Applications/MacSweep.app` (or builds from source if no release is published yet) and clears the macOS download quarantine attribute.
+
+### Manual download from GitHub Releases
+
+1. Download `MacSweep-macos.zip` from the Releases page and unzip it.
+2. Drag `MacSweep.app` into `/Applications` or `~/Applications`.
+3. Because MacSweep is not Apple-notarized, macOS Gatekeeper blocks the first launch. Either run `xattr -cr ~/Applications/MacSweep.app` in Terminal, or open the app once, click Done, and click **Open Anyway** in **System Settings > Privacy & Security**.
+
+### Build from source
+
+Requires Xcode Command Line Tools (`xcode-select --install`).
+
+```bash
+git clone https://github.com/fxsh-ai/MacSweep.git
+cd MacSweep
+./app/build_app.sh --install
+open ~/Applications/MacSweep.app
+```
+
+To package a Universal release zip (`build/MacSweep-macos.zip`):
+
+```bash
+./app/build_app.sh --universal --release
+```
+
+## Local AI (optional, via Ollama)
+
+Scanning, Smart Clean, Needs Review (with built-in rules), Undo, and Auto Upkeep all work without Ollama.
+
+To enable AI Chat and AI-written Needs Review notes locally on your Mac:
+
+1. Install [Ollama](https://ollama.com/download) (or run `brew install --cask ollama`) and open `Ollama.app`.
+2. Pull one of the recommended models:
+
+| Model | Size | Best for |
+| --- | --- | --- |
+| `gemma3:4b` | ~3.3 GB | Best default (8 GB+ RAM). Fast for Needs Review notes and everyday chat. |
+| `qwen2.5:7b` | ~4.7 GB | Best for AI Chat commands (16 GB+ RAM). Stronger instruction following. |
+| `llama3.2:3b` | ~2.0 GB | Lightest option for smaller Macs. |
+
+```bash
+ollama pull gemma3:4b
+```
+
+MacSweep automatically detects local Ollama models and picks the fastest installed model for Needs Review notes and the largest installed model for AI Chat commands. If Ollama is not installed, the AI Chat tab shows a setup card with download and copy buttons.
 
 ## How it classifies files
 

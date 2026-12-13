@@ -920,11 +920,18 @@ final class MacSweepStore: ObservableObject {
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let home = FileManager.default.homeDirectoryForCurrentUser.path
+                let bundledResources = Bundle.main.resourcePath
                 let runtimeShare = "\(home)/.local/share/macsweep"
                 let repoFallback = "\(home)/Documents/Code/macsweep"
-                let pythonPath = FileManager.default.fileExists(atPath: "\(runtimeShare)/macsweep/cli.py")
-                    ? runtimeShare
-                    : repoFallback
+                let pythonPath: String
+                if let bundledResources,
+                   FileManager.default.fileExists(atPath: "\(bundledResources)/macsweep/cli.py") {
+                    pythonPath = bundledResources
+                } else if FileManager.default.fileExists(atPath: "\(runtimeShare)/macsweep/cli.py") {
+                    pythonPath = runtimeShare
+                } else {
+                    pythonPath = repoFallback
+                }
 
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")

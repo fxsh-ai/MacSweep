@@ -956,7 +956,12 @@ struct AskAIView: View {
                 Divider()
 
                 let messages = store.activeChat?.messages ?? []
-                if messages.isEmpty && store.pendingUserMessage == nil {
+                let ollamaOffline = (store.status?.ollamaModels ?? []).isEmpty
+                if messages.isEmpty && store.pendingUserMessage == nil && ollamaOffline {
+                    OllamaSetupView(onRecheck: {
+                        await store.refreshStatusAndHistory()
+                    })
+                } else if messages.isEmpty && store.pendingUserMessage == nil {
                     VStack(spacing: 16) {
                         Image(systemName: "cpu")
                             .font(.system(size: 32))
@@ -1072,6 +1077,99 @@ struct AskAIView: View {
         guard !trimmed.isEmpty else { return }
         draft = ""
         Task { await store.sendChatMessage(trimmed) }
+    }
+}
+
+private struct OllamaSetupView: View {
+    let onRecheck: () async -> Void
+    @State private var copiedModel: String? = nil
+    @State private var isChecking = false
+
+    private let recommendedModels: [(name: String, size: String, note: String)] = [
+        ("gemma3:4b", "~3.3 GB", "Best default (8 GB+ RAM). Fast for Needs Review notes and everyday chat."),
+        ("qwen2.5:7b", "~4.7 GB", "Best for AI Chat commands (16 GB+ RAM). Stronger instruction following."),
+        ("llama3.2:3b", "~2.0 GB", "Lightest option for smaller Macs or quick summaries."),
+    ]
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "cpu")
+                .font(.system(size: 32))
+                .foregroundStyle(.secondary)
+            Text("Local AI is optional (Ollama not detected)")
+                .font(.headline)
+            Text("Scan, Smart Clean, Needs Review, Undo, and Auto Upkeep all work without Ollama. Install Ollama and pull a local model to unlock AI Chat and AI review notes.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 460)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Recommended models")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(recommendedModels, id: \.name) { item in
+                    HStack(alignment: .top, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(item.name)
+                                    .font(.callout.monospaced().weight(.semibold))
+                                Text(item.size)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(item.note)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button(copiedModel == item.name ? "Copied" : "Copy pull") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString("ollama pull \(item.name)", forType: .string)
+                            copiedModel = item.name
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(10)
+                    .background(Color(nsColor: .controlBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 1)
+                    )
+                }
+            }
+            .frame(maxWidth: 480)
+
+            HStack(spacing: 10) {
+                Button("Download Ollama") {
+                    if let url = URL(string: "https://ollama.com/download") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button {
+                    guard !isChecking else { return }
+                    isChecking = true
+                    Task {
+                        await onRecheck()
+                        isChecking = false
+                    }
+                } label: {
+                    if isChecking {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Checking...")
+                        }
+                    } else {
+                        Text("Recheck Ollama")
+                    }
+                }
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
