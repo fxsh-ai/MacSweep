@@ -136,15 +136,37 @@ def uninstall_launch_agent(home: Path, unload: bool = True) -> bool:
     return False
 
 
-def send_macos_notification(title: str, message: str) -> bool:
-    """Show a non-blocking macOS notification banner using argv (zero script injection)."""
-    script = "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run"
+def _find_macsweep_app_binary(home: Optional[Path] = None) -> Optional[Path]:
+    """Locate the installed or bundled MacSweep.app binary for native notifications."""
+    here = Path(__file__).resolve()
+    candidates = []
+    if len(here.parents) >= 3:
+        candidates.append(here.parents[2] / "MacOS/MacSweep")
+    user_home = home if home is not None else Path.home()
+    candidates.append(user_home / "Applications/MacSweep.app/Contents/MacOS/MacSweep")
+    candidates.append(Path("/Applications/MacSweep.app/Contents/MacOS/MacSweep"))
+    candidates.append(here.parent.parent / "build/MacSweep.app/Contents/MacOS/MacSweep")
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def send_macos_notification(
+    title: str,
+    message: str,
+    app_binary: Optional[Path] = None,
+) -> bool:
+    """Post a native macOS notification via MacSweep.app so it uses the MacSweep icon."""
+    binary = app_binary if app_binary is not None else _find_macsweep_app_binary()
+    if binary is None or not binary.is_file():
+        return False
     try:
         proc = subprocess.run(
-            ["/usr/bin/osascript", "-e", script, title, message],
+            [str(binary), "--notify", title, message],
             capture_output=True,
             check=False,
-            timeout=5,
+            timeout=10,
         )
         return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):

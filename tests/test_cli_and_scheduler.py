@@ -9,10 +9,15 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import List, Tuple
+from unittest import mock
 
 from macsweep.cli import main
 from macsweep.models import ActionKind, ActionTier, Finding, Policy
-from macsweep.scheduler import build_launch_agent_plist, decide_and_notify
+from macsweep.scheduler import (
+    build_launch_agent_plist,
+    decide_and_notify,
+    send_macos_notification,
+)
 from macsweep.state import StateStore
 
 
@@ -274,6 +279,39 @@ class CliAndSchedulerTests(unittest.TestCase):
         self.assertEqual(plist["ThrottleInterval"], 15)
         self.assertNotIn(str(self.home / "Downloads"), plist["WatchPaths"])
         self.assertNotIn(str(self.home / "Desktop"), plist["WatchPaths"])
+
+    def test_send_macos_notification_uses_macsweep_app_binary_and_never_osascript(self) -> None:
+        fake_app = self.root / "MacSweep.app/Contents/MacOS/MacSweep"
+        fake_app.parent.mkdir(parents=True)
+        fake_app.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_app.chmod(0o755)
+
+        with mock.patch("macsweep.scheduler.subprocess.run") as run_mock:
+            run_mock.return_value = mock.Mock(returncode=0)
+            ok = send_macos_notification("MacSweep", "Cleaned 12 MB", app_binary=fake_app)
+            self.assertTrue(ok)
+            run_mock.assert_called_once_with(
+                [str(fake_app), "--notify", "MacSweep", "Cleaned 12 MB"],
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+
+        with mock.patch("macsweep.scheduler.subprocess.run") as run_mock:
+            run_mock.return_value = mock.Mock(returncode=1)
+            self.assertFalse(send_macos_notification("MacSweep", "Denied", app_binary=fake_app))
+
+        with mock.patch("macsweep.scheduler._find_macsweep_app_binary", return_value=None), mock.patch(
+            "macsweep.scheduler.subprocess.run"
+        ) as run_mock:
+            self.assertFalse(send_macos_notification("MacSweep", "No app"))
+            run_mock.assert_not_called()
+
+    def test_no_osascript_display_notification_in_app_or_scheduler(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        for rel_path in ("macsweep/scheduler.py", "app/Bridge.swift", "app/MacSweepApp.swift"):
+            text = (repo_root / rel_path).read_text(encoding="utf-8")
+            self.assertNotIn("display notification", text, f"Found AppleScript notification in {rel_path}")
 
 
 if __name__ == "__main__":

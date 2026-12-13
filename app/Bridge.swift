@@ -213,22 +213,7 @@ final class MacSweepStore: ObservableObject {
         content.title = title
         content.body = body
         let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request) { error in
-            if error != nil {
-                DispatchQueue.global(qos: .utility).async {
-                    let proc = Process()
-                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-                    proc.arguments = [
-                        "-e", "on run argv",
-                        "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
-                        "-e", "end run",
-                        title,
-                        body,
-                    ]
-                    try? proc.run()
-                }
-            }
-        }
+        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
     }
 
     deinit {

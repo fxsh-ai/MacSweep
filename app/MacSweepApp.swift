@@ -1,7 +1,93 @@
 import AppKit
 import SwiftUI
+import UserNotifications
 
 @main
+enum MacSweepEntrypoint {
+    static func main() {
+        let args = CommandLine.arguments
+        if let idx = args.firstIndex(of: "--notify"), idx + 2 < args.count {
+            let title = args[idx + 1]
+            let body = args[idx + 2]
+            exit(postNotificationFromCLI(title: title, body: body) ? 0 : 1)
+        }
+        MacSweepApp.main()
+    }
+}
+
+private final class HeadlessNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+}
+
+private func postNotificationFromCLI(title: String, body: String) -> Bool {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+
+    let center = UNUserNotificationCenter.current()
+    let delegate = HeadlessNotificationDelegate()
+    center.delegate = delegate
+
+    var finished = false
+    var succeeded = false
+
+    func enqueue() {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let request = UNNotificationRequest(
+            identifier: UUID().uuidString,
+            content: content,
+            trigger: nil
+        )
+        center.add(request) { error in
+            DispatchQueue.main.async {
+                succeeded = (error == nil)
+                finished = true
+            }
+        }
+    }
+
+    center.getNotificationSettings { settings in
+        switch settings.authorizationStatus {
+        case .denied:
+            DispatchQueue.main.async {
+                succeeded = false
+                finished = true
+            }
+        case .notDetermined:
+            center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                if granted {
+                    enqueue()
+                } else {
+                    DispatchQueue.main.async {
+                        succeeded = false
+                        finished = true
+                    }
+                }
+            }
+        default:
+            enqueue()
+        }
+    }
+
+    let deadline = Date(timeIntervalSinceNow: 5.0)
+    while !finished && Date() < deadline {
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+    }
+    if succeeded {
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.15))
+    }
+    _ = delegate
+    return succeeded
+}
+
 struct MacSweepApp: App {
     @StateObject private var store = MacSweepStore()
 

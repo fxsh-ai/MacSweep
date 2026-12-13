@@ -256,7 +256,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("auto", help="Automated upkeep run used by the macOS LaunchAgent.")
     check_apps_p = sub.add_parser("check-apps", help="Fast check for newly installed/deleted apps and clean DMGs or leftovers.")
     check_apps_p.add_argument("--grace", type=int, default=0, help="Grace window in seconds (default 0 after watcher debounce).")
-    check_apps_p.add_argument("--no-notify", action="store_true", help="Skip osascript notification (used when MacSweep.app posts native notifications).")
+    check_apps_p.add_argument("--no-notify", action="store_true", help="Skip CLI notification (used when MacSweep.app posts notifications directly).")
     check_apps_p.add_argument("--json", action="store_true", help="Output JSON.")
     sub.add_parser("review", help="Interactive triage for ambiguous items.")
 
