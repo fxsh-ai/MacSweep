@@ -45,15 +45,20 @@ class Policy:
     oversized_app_cache_min_bytes: int = 2 * 1024 * 1024 * 1024
     large_media_min_bytes: int = 500 * 1024 * 1024
     large_media_min_age_days: int = 14
+    large_old_min_bytes: int = 250 * 1024 * 1024
+    large_old_min_age_days: int = 30
+    unused_app_min_days: int = 90
+    duplicate_min_bytes: int = 1 * 1024 * 1024
+    stale_diagnostic_min_age_days: int = 30
     stale_log_min_age_days: int = 7
     empty_dir_min_age_days: int = 14
     orphan_web_files_min_age_days: int = 14
     loose_downloads_app_min_age_days: int = 30
-    app_removal_grace_seconds: int = 600
+    app_removal_grace_seconds: int = 30
     quarantine_purge_days: int = 14
     snooze_days: int = 30
-    digest_cooldown_days: int = 7
-    digest_min_items: int = 3
+    digest_cooldown_days: int = 1
+    digest_min_items: int = 1
     digest_min_bytes: int = 100 * 1024 * 1024
     auto_quarantined_notify_min_bytes: int = 250 * 1024 * 1024
 

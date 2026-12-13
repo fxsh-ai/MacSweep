@@ -223,6 +223,47 @@ class CliAndSchedulerTests(unittest.TestCase):
         self.assertIsNone(msg2)
         self.assertEqual(len(sent), 1)
 
+    def test_default_policy_notifies_promptly_for_new_review_items(self) -> None:
+        store = StateStore(self.state_dir)
+        state = store.load()
+        policy = Policy()
+        sent: List[Tuple[str, str]] = []
+
+        def fake_notify(title: str, msg: str) -> bool:
+            sent.append((title, msg))
+            return True
+
+        item1 = Finding(
+            path=self.home / "big.mov",
+            tier=ActionTier.REVIEW,
+            action=ActionKind.REVIEW_ONLY,
+            rule="large_old_file",
+            reason="large",
+            size_bytes=50 * 1024 * 1024,
+            fingerprint="fp-1",
+        )
+        msg1 = decide_and_notify(state, [item1], 0, 0, policy, self.now, notify_fn=fake_notify)
+        self.assertIsNotNone(msg1)
+        self.assertEqual(len(sent), 1)
+
+        # Same item should not re-notify even after cooldown.
+        msg_repeat = decide_and_notify(state, [item1], 0, 0, policy, self.now + 2 * 86400, notify_fn=fake_notify)
+        self.assertIsNone(msg_repeat)
+
+        # A brand-new review item should notify after the 1-day cooldown (not blocked for 7 days).
+        item2 = Finding(
+            path=self.home / "big2.mov",
+            tier=ActionTier.REVIEW,
+            action=ActionKind.REVIEW_ONLY,
+            rule="large_old_file",
+            reason="large",
+            size_bytes=50 * 1024 * 1024,
+            fingerprint="fp-2",
+        )
+        msg2 = decide_and_notify(state, [item1, item2], 0, 0, policy, self.now + 86400 + 60, notify_fn=fake_notify)
+        self.assertIsNotNone(msg2)
+        self.assertEqual(len(sent), 2)
+
     def test_launch_agent_plist_watches_only_apps_and_runs_hourly(self) -> None:
         runtime_root = self.home / ".local/share/macsweep"
         plist = build_launch_agent_plist(runtime_root, self.home, self.state_dir)
@@ -230,6 +271,7 @@ class CliAndSchedulerTests(unittest.TestCase):
         self.assertEqual(plist["ProgramArguments"][0], "/usr/bin/python3")
         self.assertEqual(plist["EnvironmentVariables"]["PYTHONPATH"], str(runtime_root.resolve()))
         self.assertEqual(plist["StartInterval"], 3600)
+        self.assertEqual(plist["ThrottleInterval"], 15)
         self.assertNotIn(str(self.home / "Downloads"), plist["WatchPaths"])
         self.assertNotIn(str(self.home / "Desktop"), plist["WatchPaths"])
 

@@ -21,10 +21,10 @@ If `~/.local/state/macsweep/launchd.log` logs `Permission denied scanning ~/Down
 
 `./app/build_app.sh --install` compiles a native SwiftUI app and installs it to `~/Applications/MacSweep.app`. It adds a menu bar icon and a full window with four views:
 
-1. **Scan & Clean.** Run manual scans, review counts and byte totals, and quarantine safe junk or organize Downloads with one click.
-2. **Needs Review.** Inspect ambiguous items, optionally click Ask Local Ollama to get conservative read-only advice (MacSweep automatically selects your fastest installed Ollama model), and click Quarantine, Move to Archive, Keep Forever, or Snooze 30d.
+1. **Scan & Clean.** Displays Macintosh HD storage usage, runs Smart Scan (safe junk, Downloads organization, stale crash reports, SHA-256 duplicates, and large/old files), and quarantines safe junk with one click.
+2. **Needs Review.** Filter by Caches & Apps, Large Files, Duplicates, or Other. Every item shows a plain-English title, risk badge, what it is, and what happens if deleted, automatically enriched and cached by your fastest local Ollama model.
 3. **Undo & History.** Restore an entire run or any individual file from quarantine or its organized folder with one click, or move quarantine folders to macOS Trash.
-4. **Auto Upkeep.** Toggle the background `LaunchAgent`, manage permanent keep-forever paths with Finder pickers, check local Ollama models, and view the background log.
+4. **Auto Upkeep.** Toggle the background `LaunchAgent`, inspect or disable third-party user Startup Items (`~/Library/LaunchAgents`), manage permanent keep-forever paths with Finder pickers, check auto-selected Ollama status, and view the background log.
 
 ## Commands
 

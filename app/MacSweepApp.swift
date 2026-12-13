@@ -11,8 +11,14 @@ struct MacSweepApp: App {
         }
         .defaultSize(width: 960, height: 640)
 
-        MenuBarExtra("MacSweep", systemImage: "folder.badge.gearshape") {
+        MenuBarExtra {
             MenuBarContentView(store: store)
+        } label: {
+            if store.reviewCount > 0 {
+                Label("\(store.reviewCount)", systemImage: "folder.badge.gearshape")
+            } else {
+                Image(systemName: "folder.badge.gearshape")
+            }
         }
         .menuBarExtraStyle(.window)
     }
@@ -44,14 +50,14 @@ struct MenuBarContentView: View {
                         .foregroundStyle(.secondary)
                 }
                 HStack {
-                    Text("Needs review")
+                    Text("Questions for you")
                     Spacer()
                     Text("\(store.reviewCount)")
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
                 HStack {
-                    Text("Undoable quarantine")
+                    Text("Recently cleaned")
                     Spacer()
                     Text(formatBytes(store.history?.quarantineBytes ?? 0))
                         .monospacedDigit()
@@ -101,7 +107,10 @@ struct MenuBarContentView: View {
                 NSApp.activate(ignoringOtherApps: true)
                 openWindow(id: "main")
             } label: {
-                Label("Open MacSweep Window", systemImage: "macwindow")
+                Label(
+                    store.reviewCount > 0 ? "Review \(store.reviewCount) Item(s)" : "Open MacSweep Window",
+                    systemImage: store.reviewCount > 0 ? "tray.full" : "macwindow"
+                )
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 

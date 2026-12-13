@@ -47,6 +47,8 @@ class StateStore:
         self.state_dir = state_dir
         self.state_path = state_dir / "state.json"
         self.journal_path = state_dir / "journal.jsonl"
+        self.advice_cache_path = state_dir / "advice_cache.json"
+        self.chats_path = state_dir / "chats.json"
         self.quarantine_dir = state_dir / "quarantine"
         self.lock_path = state_dir / "run.lock"
 
@@ -83,14 +85,41 @@ class StateStore:
 
     def save(self, state: Dict[str, object]) -> None:
         """Atomically persist state.json."""
+        self._atomic_write_json(self.state_path, state)
+
+    def load_advice_cache(self) -> Dict[str, Dict[str, object]]:
+        if not self.advice_cache_path.exists():
+            return {}
+        try:
+            data = json.loads(self.advice_cache_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def save_advice_cache(self, cache: Dict[str, Dict[str, object]]) -> None:
+        self._atomic_write_json(self.advice_cache_path, cache)
+
+    def load_chats(self) -> List[Dict[str, object]]:
+        if not self.chats_path.exists():
+            return []
+        try:
+            data = json.loads(self.chats_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except (OSError, ValueError, TypeError):
+            return []
+
+    def save_chats(self, chats: List[Dict[str, object]]) -> None:
+        self._atomic_write_json(self.chats_path, chats)
+
+    def _atomic_write_json(self, target_path: Path, payload: object) -> None:
         self.ensure_dir()
-        fd, tmp_name = tempfile.mkstemp(prefix="state-", suffix=".tmp", dir=str(self.state_dir))
+        fd, tmp_name = tempfile.mkstemp(prefix=f"{target_path.stem}-", suffix=".tmp", dir=str(self.state_dir))
         tmp_path = Path(tmp_name)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(state, handle, indent=2, sort_keys=True)
+                json.dump(payload, handle, indent=2, sort_keys=True)
                 handle.write("\n")
-            os.replace(tmp_path, self.state_path)
+            os.replace(tmp_path, target_path)
         except Exception:
             if tmp_path.exists():
                 tmp_path.unlink()
@@ -134,29 +163,76 @@ class StateStore:
         self.save(state)
         return True
 
-    def snooze(self, fingerprint: str, days: int, now: Optional[float] = None) -> None:
+    def snooze(
+        self,
+        fingerprint: str,
+        days: int,
+        now: Optional[float] = None,
+        path: str = "",
+        title: str = "",
+        rule: str = "",
+    ) -> None:
         ts = now if now is not None else time.time()
         state = self.load()
-        snoozed: Dict[str, float] = dict(state.get("snoozed", {}))
-        snoozed[fingerprint] = ts + days * 86400
+        snoozed: Dict[str, object] = dict(state.get("snoozed", {}))
+        snoozed[fingerprint] = {
+            "until": ts + days * 86400,
+            "path": path,
+            "title": title,
+            "rule": rule,
+        }
         state["snoozed"] = snoozed
         self.save(state)
+
+    def unsnooze(self, fingerprint: str) -> bool:
+        state = self.load()
+        snoozed: Dict[str, object] = dict(state.get("snoozed", {}))
+        if fingerprint not in snoozed:
+            return False
+        snoozed.pop(fingerprint, None)
+        state["snoozed"] = snoozed
+        self.save(state)
+        return True
+
+    def _snooze_until(self, entry: object) -> float:
+        if isinstance(entry, (int, float)):
+            return float(entry)
+        if isinstance(entry, dict) and isinstance(entry.get("until"), (int, float)):
+            return float(entry["until"])
+        return 0.0
 
     def is_snoozed(self, state: Dict[str, object], fingerprint: str, now: float) -> bool:
         snoozed = state.get("snoozed", {})
         if not isinstance(snoozed, dict):
             return False
-        until = snoozed.get(fingerprint)
-        return isinstance(until, (int, float)) and float(until) > now
+        return self._snooze_until(snoozed.get(fingerprint)) > now
 
     def prune_expired_snoozes(self, state: Dict[str, object], now: float) -> None:
         snoozed = state.get("snoozed", {})
         if isinstance(snoozed, dict):
             state["snoozed"] = {
-                fp: float(until)
-                for fp, until in snoozed.items()
-                if isinstance(until, (int, float)) and float(until) > now
+                fp: entry
+                for fp, entry in snoozed.items()
+                if self._snooze_until(entry) > now
             }
+
+    def list_snoozed_items(self, state: Dict[str, object], now: float) -> List[Dict[str, object]]:
+        snoozed = state.get("snoozed", {})
+        if not isinstance(snoozed, dict):
+            return []
+        items: List[Dict[str, object]] = []
+        for fp, entry in snoozed.items():
+            until = self._snooze_until(entry)
+            if until <= now:
+                continue
+            if isinstance(entry, dict):
+                path = str(entry.get("path", ""))
+                title = str(entry.get("title", "")) or (Path(path).name if path else fp)
+                rule = str(entry.get("rule", ""))
+            else:
+                path, title, rule = "", fp, ""
+            items.append({"fingerprint": fp, "path": path, "title": title, "rule": rule, "until": until})
+        return sorted(items, key=lambda item: float(item["until"]))
 
     def update_app_snapshot(
         self,

@@ -15,7 +15,9 @@ from macsweep.apps import (
     find_removed_app_leftovers,
     normalize_token,
     scan_installed_apps,
+    scan_unused_apps,
 )
+from macsweep.clutter import scan_exact_duplicates, scan_large_old_files, scan_stale_logs
 from macsweep.downloads import scan_downloads
 from macsweep.models import ActionKind, ActionTier, AppRecord, Finding, Policy, ScanReport, format_bytes
 from macsweep.safety import SafetyGuard, is_empty_dir, measure_path_size, safe_iterdir, safe_mtime
@@ -248,65 +250,46 @@ def scan_caches(
                 )
             )
 
-    # Older Playwright browser revisions are SAFE_JUNK; other browser-test caches are REVIEW.
+    # Older Playwright builds and stale browser-test caches auto-clean safely when idle >14d.
     findings.extend(_scan_playwright_revisions(caches_dir / "ms-playwright", guard, warnings))
     browser_tool_caches = (
-        (caches_dir / "ms-playwright-go", "Playwright Go browser cache"),
-        (home / ".cache/puppeteer", "Puppeteer browser cache"),
-        (home / ".cache/chrome-devtools-mcp", "Chrome DevTools MCP browser cache"),
+        (caches_dir / "ms-playwright-go", "Playwright Go browser cache", None),
+        (home / ".cache/puppeteer", "Puppeteer browser cache", None),
+        (home / ".cache/chrome-devtools-mcp", "Chrome DevTools MCP browser cache", "chrome-devtools-mcp"),
     )
-    for cache_path, label in browser_tool_caches:
+    for cache_path, label, proc_token in browser_tool_caches:
         if not cache_path.exists() or guard.block_reason(cache_path) is not None:
             continue
+        if proc_token and _is_process_pattern_running(proc_token):
+            continue
         size = measure_path_size(cache_path)
-        if size >= policy.browser_tool_review_min_bytes:
-            recent = _recent_activity_mtime(cache_path)
+        if size < policy.browser_tool_review_min_bytes:
+            continue
+        recent = _recent_activity_mtime(cache_path)
+        if now - recent >= policy.dev_cache_min_age_days * 86400:
             findings.append(
                 Finding(
                     path=cache_path,
-                    tier=ActionTier.REVIEW,
-                    action=ActionKind.REVIEW_ONLY,
-                    suggested_action=ActionKind.TRASH,
-                    rule="browser_tool_cache",
-                    reason=f"{label} ({format_bytes(size)}; re-downloads when tools run)",
+                    tier=ActionTier.SAFE_JUNK,
+                    action=ActionKind.TRASH,
+                    rule="rebuildable_dev_cache",
+                    reason=f"Unused {label} ({format_bytes(size)}; rebuilds automatically if needed)",
                     size_bytes=size,
                     fingerprint=make_fingerprint(
-                        cache_path, size, recent, rule="browser_tool_cache", is_dir=cache_path.is_dir()
+                        cache_path, size, recent, rule="rebuildable_dev_cache", is_dir=cache_path.is_dir()
                     ),
                 )
             )
 
-    # Advisory-only review for oversized app caches (>2 GB, e.g., Spotify/Chrome); clear inside app.
-    excluded_oversized = {"ms-playwright", "ms-playwright-go", "pip", "Homebrew"}
-    if caches_dir.is_dir():
-        for entry in safe_iterdir(caches_dir, warnings):
-            if (
-                entry.name.startswith("com.apple.")
-                or entry.name in excluded_oversized
-                or entry in updater_paths
-                or not entry.is_dir()
-                or entry.is_symlink()
-                or guard.block_reason(entry) is not None
-            ):
-                continue
-            size = measure_path_size(entry)
-            if size >= policy.oversized_app_cache_min_bytes:
-                findings.append(
-                    Finding(
-                        path=entry,
-                        tier=ActionTier.REVIEW,
-                        action=ActionKind.REVIEW_ONLY,
-                        suggested_action=ActionKind.REVIEW_ONLY,
-                        rule="oversized_app_cache",
-                        reason=f"Large app cache ({format_bytes(size)}); clear from inside the app's settings",
-                        size_bytes=size,
-                        fingerprint=make_fingerprint(
-                            entry, size, 0.0, rule="oversized_app_cache", is_dir=True
-                        ),
-                    )
-                )
-
     return findings
+
+
+def _is_process_pattern_running(pattern: str) -> bool:
+    try:
+        proc = subprocess.run(["/bin/ps", "-axo", "args"], capture_output=True, text=True, check=False, timeout=5)
+        return proc.returncode == 0 and pattern.lower() in proc.stdout.lower()
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def scan_dead_launch_agents(
@@ -582,9 +565,13 @@ def run_full_scan(
     raw_findings.extend(find_removed_app_leftovers(confirmed_removed_apps, home, guard, installed_apps))
     raw_findings.extend(scan_downloads(home, installed_apps, guard, policy, now, warnings))
     raw_findings.extend(scan_caches(home, guard, policy, now, warnings, running_procs_fn=running_procs_fn))
+    raw_findings.extend(scan_stale_logs(home, guard, policy, now, warnings))
     raw_findings.extend(scan_dead_launch_agents(home, guard, warnings))
     raw_findings.extend(find_known_app_orphans(installed_apps, home, guard))
+    raw_findings.extend(scan_unused_apps(installed_apps, home, guard, policy, now))
     raw_findings.extend(scan_loose_clutter(home, guard, policy, now, warnings, installed_apps))
+    raw_findings.extend(scan_exact_duplicates(home, guard, policy, warnings))
+    raw_findings.extend(scan_large_old_files(home, guard, policy, now, warnings))
 
     seen_mutating: Set[Path] = set()
     seen_review: Set[Path] = set()

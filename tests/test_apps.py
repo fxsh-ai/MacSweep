@@ -12,8 +12,9 @@ from macsweep.apps import (
     find_removed_app_leftovers,
     match_installer_to_app,
     scan_installed_apps,
+    scan_unused_apps,
 )
-from macsweep.models import ActionKind, ActionTier, AppRecord
+from macsweep.models import ActionKind, ActionTier, AppRecord, Policy
 from macsweep.safety import SafetyGuard
 from macsweep.state import StateStore
 
@@ -111,6 +112,9 @@ class AppInventoryAndUninstallTests(unittest.TestCase):
         cache_dir = self.home / "Library/Caches/com.example.widget"
         cache_dir.mkdir(parents=True)
         (cache_dir / "data.bin").write_bytes(b"0" * 1024)
+        container_cache = self.home / "Library/Containers/com.example.widget/Data/Library/Caches"
+        container_cache.mkdir(parents=True)
+        (container_cache / "blob.bin").write_bytes(b"c" * 256)
         support_dir = self.home / "Library/Application Support/WidgetApp"
         support_dir.mkdir(parents=True)
         (support_dir / "db.sqlite").write_bytes(b"1" * 512)
@@ -123,10 +127,66 @@ class AppInventoryAndUninstallTests(unittest.TestCase):
         leftovers = find_removed_app_leftovers(confirmed, self.home, guard, installed_apps=apps_t1)
         by_path = {f.path: f for f in leftovers}
         self.assertEqual(by_path[cache_dir].tier, ActionTier.SAFE_JUNK)
-        self.assertEqual(by_path[cache_dir].action, ActionKind.TRASH)
-        self.assertEqual(by_path[support_dir].tier, ActionTier.REVIEW)
-        self.assertEqual(by_path[la_plist].suggested_action, ActionKind.UNLOAD_AND_TRASH)
+        self.assertEqual(by_path[container_cache].tier, ActionTier.SAFE_JUNK)
+        self.assertEqual(by_path[support_dir].tier, ActionTier.SAFE_JUNK)
+        self.assertEqual(by_path[la_plist].action, ActionKind.UNLOAD_AND_TRASH)
         self.assertTrue(by_path[support_dir].urgent)
+
+    def test_removed_app_cleans_matching_home_folder_and_skips_standard_dirs(self) -> None:
+        home_data = self.home / "superwhisper"
+        home_data.mkdir()
+        (home_data / "models.bin").write_bytes(b"x" * 2048)
+        standard_dir = self.home / "Documents"
+        standard_dir.mkdir()
+
+        removed = [
+            AppRecord(
+                name="Superwhisper",
+                path="/Applications/superwhisper.app",
+                bundle_id="com.superduper.superwhisper",
+                last_seen=0.0,
+            ),
+            AppRecord(
+                name="Documents",
+                path="/Applications/Documents.app",
+                bundle_id="com.example.documents",
+                last_seen=0.0,
+            ),
+        ]
+        guard = SafetyGuard(self.home, mounted_images=set())
+        leftovers = find_removed_app_leftovers(removed, self.home, guard, installed_apps={})
+        by_path = {f.path: f for f in leftovers}
+        self.assertIn(home_data, by_path)
+        self.assertEqual(by_path[home_data].tier, ActionTier.SAFE_JUNK)
+        self.assertEqual(by_path[home_data].action, ActionKind.TRASH)
+        self.assertNotIn(standard_dir, by_path)
+
+    def test_unused_apps_scanner_flags_old_idle_apps_and_skips_recent_or_running(self) -> None:
+        now = 1_800_000_000.0
+        old_game = _create_fake_app(self.apps_dir, "OldGame", "com.example.oldgame")
+        recent_app = _create_fake_app(self.apps_dir, "DailyApp", "com.example.daily")
+        running_app = _create_fake_app(self.apps_dir, "LiveApp", "com.example.live")
+        helper_app = _create_fake_app(self.apps_dir, "MacSweep", "com.macsweep.app")
+
+        apps = scan_installed_apps([self.apps_dir], now=now, warnings=[])
+        guard = SafetyGuard(self.home, mounted_images=set())
+        spotlight = {
+            str(old_game.resolve()): (now - 150 * 86400, now - 200 * 86400),
+            str(recent_app.resolve()): (now - 5 * 86400, now - 200 * 86400),
+            str(running_app.resolve()): (now - 180 * 86400, now - 200 * 86400),
+            str(helper_app.resolve()): (now - 180 * 86400, now - 200 * 86400),
+        }
+        findings = scan_unused_apps(
+            apps,
+            self.home,
+            guard,
+            Policy(unused_app_min_days=90),
+            now,
+            running_apps={str(running_app.resolve())},
+            spotlight_dates=spotlight,
+        )
+        self.assertEqual([f.path for f in findings], [old_game.resolve()])
+        self.assertEqual(findings[0].rule, "unused_app")
 
     def test_renamed_app_keeping_bundle_id_is_not_marked_uninstalled(self) -> None:
         store = StateStore(self.home / ".local/state/macsweep")
@@ -170,9 +230,14 @@ class AppInventoryAndUninstallTests(unittest.TestCase):
         self.assertTrue(canary.exists())
 
     def test_known_orphans_use_whole_word_matching_and_ignore_pwas(self) -> None:
-        (self.home / "Library/Application Support/zoom.us").mkdir(parents=True)
-        (self.home / "Library/Application Support/Arc").mkdir(parents=True)
+        zoom_dir = self.home / "Library/Application Support/zoom.us"
+        zoom_dir.mkdir(parents=True)
+        (zoom_dir / "settings.db").write_bytes(b"z" * 100)
+        arc_dir = self.home / "Library/Application Support/Arc"
+        arc_dir.mkdir(parents=True)
+        (arc_dir / "Profile.db").write_bytes(b"a" * 100)
         (self.home / ".codeium/windsurf/ws-browser").mkdir(parents=True)
+        (self.home / ".codeium/windsurf/ws-browser/data").write_bytes(b"w" * 100)
         (self.home / ".codeium/windsurf/memories").mkdir(parents=True)
         # An installed app named "Arcade" must NOT hide the "Arc" browser orphan.
         _create_fake_app(self.apps_dir, "Arcade", "com.example.arcade")
@@ -182,12 +247,37 @@ class AppInventoryAndUninstallTests(unittest.TestCase):
         apps = scan_installed_apps([self.apps_dir], now=1000.0, warnings=[])
         guard = SafetyGuard(self.home, mounted_images=set())
         orphans = find_known_app_orphans(apps, self.home, guard)
+        by_path = {f.path: f for f in orphans}
+        self.assertIn(zoom_dir, by_path)
+        self.assertIn(arc_dir, by_path)
+        self.assertIn(self.home / ".codeium/windsurf/ws-browser", by_path)
+        self.assertNotIn(self.home / ".codeium/windsurf/memories", by_path)
+        self.assertNotIn(self.home / ".codeium", by_path)
+        # Verified uninstalled app data should auto-clean as SAFE_JUNK, not nag in Review.
+        self.assertEqual(by_path[zoom_dir].tier, ActionTier.SAFE_JUNK)
+        self.assertEqual(by_path[zoom_dir].action, ActionKind.TRASH)
+
+    def test_known_orphans_ignore_native_messaging_host_stubs(self) -> None:
+        arc_stub = self.home / "Library/Application Support/Arc/User Data/NativeMessagingHosts"
+        arc_stub.mkdir(parents=True)
+        (arc_stub / "com.1password.1password.json").write_text('{"name":"com.1password.1password"}', encoding="utf-8")
+
+        mozilla_stub = self.home / "Library/Application Support/Mozilla/NativeMessagingHosts"
+        mozilla_stub.mkdir(parents=True)
+        (mozilla_stub / "com.1password.1password.json").write_text('{"name":"com.1password.1password"}', encoding="utf-8")
+
+        vivaldi_real = self.home / "Library/Application Support/Vivaldi"
+        (vivaldi_real / "NativeMessagingHosts").mkdir(parents=True)
+        (vivaldi_real / "NativeMessagingHosts/com.1password.1password.json").write_text("{}", encoding="utf-8")
+        (vivaldi_real / "Default").mkdir(parents=True)
+        (vivaldi_real / "Default/Preferences").write_text("{}", encoding="utf-8")
+
+        guard = SafetyGuard(self.home, mounted_images=set())
+        orphans = find_known_app_orphans({}, self.home, guard)
         paths = {f.path for f in orphans}
-        self.assertIn(self.home / "Library/Application Support/zoom.us", paths)
-        self.assertIn(self.home / "Library/Application Support/Arc", paths)
-        self.assertIn(self.home / ".codeium/windsurf/ws-browser", paths)
-        self.assertNotIn(self.home / ".codeium/windsurf/memories", paths)
-        self.assertNotIn(self.home / ".codeium", paths)
+        self.assertNotIn(self.home / "Library/Application Support/Arc", paths)
+        self.assertNotIn(self.home / "Library/Application Support/Mozilla", paths)
+        self.assertIn(vivaldi_real, paths)
 
 
 if __name__ == "__main__":

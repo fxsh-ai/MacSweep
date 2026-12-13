@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
+import subprocess
 import sys
 import time
 import uuid
@@ -11,9 +13,12 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, TextIO
 
 from macsweep import __version__
+from macsweep.apps import find_app_library_paths, find_removed_app_leftovers, read_app_bundle_info, scan_installed_apps
+from macsweep.clutter import list_startup_agents
 from macsweep.executor import apply_findings, list_history, purge_quarantine, undo_last_run
+from macsweep.explain import explain_finding
 from macsweep.models import ActionKind, ActionTier, AppRecord, Finding, Policy, ScanReport, format_bytes
-from macsweep.ollama import advise_review_items, list_local_models
+from macsweep.ollama import advise_review_items, chat_with_local_ai, list_local_models, plan_command_actions
 from macsweep.rules import run_full_scan
 from macsweep.safety import SafetyGuard, measure_path_size
 from macsweep.scheduler import (
@@ -123,8 +128,13 @@ def _report_to_json(report: ScanReport, active_review: Sequence[Finding]) -> str
 
 
 def _finding_dict(f: Finding) -> Dict[str, object]:
+    exp = explain_finding(f)
     return {
         "path": str(f.path),
+        "display_name": exp.display_name,
+        "what_it_is": exp.what_it_is,
+        "if_deleted": exp.if_deleted,
+        "risk_level": exp.risk_level,
         "tier": f.tier.value,
         "action": f.action.value,
         "destination": str(f.destination) if f.destination else None,
@@ -237,6 +247,9 @@ def build_parser() -> argparse.ArgumentParser:
     clean_p.add_argument("--json", action="store_true", help="Output JSON.")
 
     sub.add_parser("auto", help="Automated upkeep run used by the macOS LaunchAgent.")
+    check_apps_p = sub.add_parser("check-apps", help="Fast check for newly deleted apps and clean their leftovers.")
+    check_apps_p.add_argument("--grace", type=int, default=0, help="Grace window in seconds (default 0 after watcher debounce).")
+    check_apps_p.add_argument("--json", action="store_true", help="Output JSON.")
     sub.add_parser("review", help="Interactive triage for ambiguous items.")
 
     hist_p = sub.add_parser("history", help="List past runs and restorable items.")
@@ -247,17 +260,35 @@ def build_parser() -> argparse.ArgumentParser:
     act_p.add_argument(
         "--action",
         required=True,
-        choices=("trash", "move", "unload_and_trash", "keep", "snooze"),
+        choices=("trash", "move", "unload_and_trash", "clean_app_leftovers", "keep", "snooze", "unsnooze"),
     )
     act_p.add_argument("--dest", default=None, help="Destination path for move action.")
     act_p.add_argument("--label", default=None, help="launchd label for unload_and_trash.")
+    act_p.add_argument("--title", default="", help="Display title stored for snoozed items.")
+    act_p.add_argument("--days", type=int, default=None, help="Optional snooze duration in days.")
     act_p.add_argument("--rule", default="manual_review", help="Originating rule name.")
-    act_p.add_argument("--fingerprint", default="", help="Item fingerprint for snooze.")
+    act_p.add_argument("--fingerprint", default="", help="Item fingerprint for snooze/unsnooze.")
     act_p.add_argument("--json", action="store_true", help="Output JSON.")
 
     adv_p = sub.add_parser("advise", help="Ask local Ollama for conservative advice on Needs Review items.")
     adv_p.add_argument("--model", default=None, help="Local Ollama model name.")
+    adv_p.add_argument("--refresh", action="store_true", help="Ignore cached advice and re-query Ollama.")
     adv_p.add_argument("--json", action="store_true", help="Output JSON.")
+
+    cmd_p = sub.add_parser("command", help="Run a natural-language organize/clean instruction via local Ollama.")
+    cmd_p.add_argument("instruction", help="What to organize or clean.")
+    cmd_p.add_argument("--model", default=None, help="Optional Ollama model override.")
+    cmd_p.add_argument("--json", action="store_true", help="Output JSON.")
+
+    chat_p = sub.add_parser("chat", help="Send a message in a persistent local Ollama conversation.")
+    chat_p.add_argument("--message", required=True, help="User message.")
+    chat_p.add_argument("--chat-id", default=None, help="Existing conversation ID.")
+    chat_p.add_argument("--model", default=None, help="Optional Ollama model override.")
+    chat_p.add_argument("--json", action="store_true", help="Output JSON.")
+
+    chats_p = sub.add_parser("chats", help="List or delete saved Ask AI conversations.")
+    chats_p.add_argument("--delete", dest="delete_id", default=None, help="Delete a conversation by ID.")
+    chats_p.add_argument("--json", action="store_true", help="Output JSON.")
 
     undo_p = sub.add_parser("undo", help="Reverse the most recent run, a specific run, or a single item.")
     undo_p.add_argument("--dry-run", action="store_true", help="Preview what undo would restore.")
@@ -321,6 +352,12 @@ def main(
         return _handle_act(args, resolved_home, store, cfg, ts, out)
     if args.command == "advise":
         return _handle_advise(args, resolved_home, resolved_apps, store, cfg, ts, out)
+    if args.command == "command":
+        return _handle_ai_command(args, resolved_home, store, ts, out)
+    if args.command == "chat":
+        return _handle_chat(args, resolved_home, resolved_apps, store, ts, out)
+    if args.command == "chats":
+        return _handle_chats(args, store, out)
 
     if args.command == "scan":
         state = store.load()
@@ -352,6 +389,8 @@ def main(
         return _handle_review(resolved_home, resolved_apps, store, cfg, ts, input_fn, out)
     if args.command == "auto":
         return _handle_auto(resolved_home, resolved_apps, store, cfg, ts, out)
+    if args.command == "check-apps":
+        return _handle_check_apps(resolved_home, resolved_apps, store, cfg, ts, args.grace, args.json, out)
     return 1
 
 
@@ -522,6 +561,15 @@ def _handle_auto(
             newly_confirmed = store.update_app_snapshot(
                 state, current_apps, now, policy.app_removal_grace_seconds
             )
+            # If an app just disappeared while MacSweep.app is closed, wait briefly and re-check in the same run
+            # so auto-updaters can finish while real uninstalls clean up and notify within seconds.
+            if not newly_confirmed and state.get("pending_removed_apps"):
+                wait_sec = max(1, min(policy.app_removal_grace_seconds, 12))
+                time.sleep(wait_sec)
+                now_after = time.time()
+                recheck_apps = scan_installed_apps(app_dirs, now_after, [])
+                newly_confirmed = store.update_app_snapshot(state, recheck_apps, now_after, wait_sec)
+                current_apps = recheck_apps
             if newly_confirmed:
                 confirmed = _confirmed_records_from_state(state)
                 report, _ = run_full_scan(home, app_dirs, guard, policy, now, confirmed)
@@ -538,7 +586,16 @@ def _handle_auto(
                 store, max_age_days=policy.quarantine_purge_days, dry_run=False, now=now
             )
             active_review = _filter_active_review(report.findings, store, state, now)
-            note = decide_and_notify(state, active_review, quarantined, organized, policy, now)
+            removed_names = [rec.name for rec in newly_confirmed]
+            note = decide_and_notify(
+                state,
+                active_review,
+                quarantined,
+                organized,
+                policy,
+                now,
+                removed_app_names=removed_names,
+            )
             store.merge_and_save(
                 {
                     "known_apps": state["known_apps"],
@@ -558,6 +615,73 @@ def _handle_auto(
             return 0
     except LockBusyError:
         out.write("Skipped: another macsweep run is already active.\n")
+        return 0
+
+
+def _handle_check_apps(
+    home: Path,
+    app_dirs: Sequence[Path],
+    store: StateStore,
+    policy: Policy,
+    now: float,
+    grace_seconds: int,
+    as_json: bool,
+    out: TextIO,
+) -> int:
+    try:
+        with store.acquire_lock():
+            state = store.load()
+            guard = SafetyGuard(home, keep_paths=state.get("keep_paths", []))
+            warnings: List[str] = []
+            current_apps = scan_installed_apps(app_dirs, now, warnings)
+            # First pass marks missing apps pending; if grace_seconds == 0, confirm immediately.
+            newly = store.update_app_snapshot(state, current_apps, now, grace_seconds)
+            if grace_seconds == 0 and state.get("pending_removed_apps"):
+                newly = newly + store.update_app_snapshot(state, current_apps, now, 0)
+
+            removed_records = list(newly)
+            leftovers = find_removed_app_leftovers(removed_records, home, guard, current_apps)
+            entries = apply_findings(leftovers, guard, store, home, dry_run=False, now=now)
+            cleaned_bytes = sum(e.size_bytes for e in entries if e.status == "applied")
+            cleaned_count = sum(1 for e in entries if e.status == "applied")
+            removed_names = [rec.name for rec in removed_records]
+
+            note = None
+            if removed_names and cleaned_count > 0:
+                note = decide_and_notify(
+                    state,
+                    [],
+                    cleaned_bytes,
+                    0,
+                    policy,
+                    now,
+                    removed_app_names=removed_names,
+                )
+
+            store.merge_and_save(
+                {
+                    "known_apps": state["known_apps"],
+                    "pending_removed_apps": state["pending_removed_apps"],
+                    "confirmed_removed_apps": state["confirmed_removed_apps"],
+                    "notified_fingerprints": state["notified_fingerprints"],
+                }
+            )
+            payload = {
+                "removed_apps": removed_names,
+                "cleaned_count": cleaned_count,
+                "cleaned_bytes": cleaned_bytes,
+                "notified": bool(note),
+            }
+            if as_json:
+                out.write(json.dumps(payload, indent=2) + "\n")
+            else:
+                out.write(
+                    f"check-apps: removed={removed_names}, cleaned={cleaned_count} ({format_bytes(cleaned_bytes)})\n"
+                )
+            return 0
+    except LockBusyError:
+        if as_json:
+            out.write(json.dumps({"removed_apps": [], "cleaned_count": 0, "cleaned_bytes": 0, "notified": False}) + "\n")
         return 0
 
 
@@ -651,8 +775,59 @@ def _handle_act(
                 if not args.fingerprint:
                     result = {"status": "failed", "error": "missing fingerprint for snooze"}
                 else:
-                    store.snooze(args.fingerprint, policy.snooze_days, now=now)
-                    result = {"status": "snoozed", "days": policy.snooze_days}
+                    snooze_days = args.days if (args.days and args.days > 0) else policy.snooze_days
+                    store.snooze(
+                        args.fingerprint,
+                        snooze_days,
+                        now=now,
+                        path=str(target),
+                        title=args.title or target.name,
+                        rule=args.rule,
+                    )
+                    result = {"status": "snoozed", "days": snooze_days}
+            elif args.action == "unsnooze":
+                if not args.fingerprint:
+                    result = {"status": "failed", "error": "missing fingerprint for unsnooze"}
+                else:
+                    removed = store.unsnooze(args.fingerprint)
+                    result = {"status": "unsnoozed" if removed else "skipped"}
+            elif args.action == "clean_app_leftovers":
+                state = store.load()
+                guard = SafetyGuard(home, keep_paths=state.get("keep_paths", []))
+                warnings: List[str] = []
+                app_name = target.stem
+                bundle_id = None
+                if target.exists():
+                    app_name, bundle_id = read_app_bundle_info(target, warnings)
+                else:
+                    known = state.get("known_apps", {})
+                    if isinstance(known, dict):
+                        info = known.get(str(target.resolve())) or known.get(str(target))
+                        if isinstance(info, dict):
+                            app_name = str(info.get("name") or app_name)
+                            bundle_id = str(info["bundle_id"]) if info.get("bundle_id") else None
+                rec = AppRecord(name=app_name, path=str(target), bundle_id=bundle_id, last_seen=now)
+                installed = scan_installed_apps(default_app_dirs(home), now, warnings)
+                active_bids = {r.bundle_id.lower() for r in installed.values() if r.bundle_id and r.path != str(target)}
+                matches = find_app_library_paths(rec, home, guard, active_bids)
+                batch = [
+                    Finding(
+                        path=p,
+                        tier=ActionTier.SAFE_JUNK,
+                        action=kind,
+                        rule="removed_app_leftover",
+                        reason=f"Leftover {lbl} from removed app {app_name}",
+                        size_bytes=measure_path_size(p),
+                    )
+                    for p, kind, lbl in matches
+                ]
+                entries = apply_findings(batch, guard, store, home, dry_run=False, now=now)
+                cleaned = sum(e.size_bytes for e in entries if e.status == "applied")
+                result = {
+                    "status": "applied",
+                    "cleaned_count": sum(1 for e in entries if e.status == "applied"),
+                    "cleaned_bytes": cleaned,
+                }
             else:
                 state = store.load()
                 guard = SafetyGuard(home, keep_paths=state.get("keep_paths", []))
@@ -679,7 +854,7 @@ def _handle_act(
         out.write(json.dumps(result, indent=2) + "\n")
     else:
         out.write(f"{result.get('status')}: {args.path}\n")
-    return 0 if result.get("status") in ("applied", "kept", "snoozed") else 1
+    return 0 if result.get("status") in ("applied", "kept", "snoozed", "unsnoozed") else 1
 
 
 def _handle_advise(
@@ -699,14 +874,28 @@ def _handle_advise(
     active = _filter_active_review(report.findings, store, state, now)
     models = list_local_models()
     chosen = args.model or (models[0] if models else None)
+    cache = store.load_advice_cache()
+    before_keys = set(cache.keys())
     try:
-        advice_map = advise_review_items(active, home, model=chosen)
+        advice_map = advise_review_items(
+            active,
+            home,
+            model=chosen,
+            cache=cache,
+            force_refresh=getattr(args, "refresh", False),
+        )
     except RuntimeError as exc:
         if args.json:
             out.write(json.dumps({"error": str(exc), "models": models, "advice": {}}) + "\n")
         else:
             out.write(f"Ollama advisor error: {exc}\n")
         return 1
+
+    if set(cache.keys()) != before_keys or getattr(args, "refresh", False):
+        try:
+            store.save_advice_cache(cache)
+        except OSError:
+            pass
 
     payload = {
         "model": chosen,
@@ -720,6 +909,259 @@ def _handle_advise(
         for path, adv in advice_map.items():
             out.write(f"  [{adv.verdict.upper()} / {adv.confidence}] {path}: {adv.summary}\n")
     return 0
+
+
+def _handle_ai_command(
+    args: argparse.Namespace,
+    home: Path,
+    store: StateStore,
+    now: float,
+    out: TextIO,
+) -> int:
+    try:
+        with store.acquire_lock():
+            state = store.load()
+            guard = SafetyGuard(home, keep_paths=state.get("keep_paths", []))
+            try:
+                model_used, findings, skipped = plan_command_actions(
+                    args.instruction, home, guard, model=args.model
+                )
+            except RuntimeError as exc:
+                if args.json:
+                    out.write(json.dumps({"error": str(exc)}) + "\n")
+                else:
+                    out.write(f"Command failed: {exc}\n")
+                return 1
+
+            run_id = uuid.uuid4().hex[:12]
+            entries = apply_findings(findings, guard, store, home, dry_run=False, now=now, run_id=run_id)
+            applied = [e for e in entries if e.status == "applied"]
+            payload = {
+                "model": model_used,
+                "run_id": run_id if applied else None,
+                "applied_count": len(applied),
+                "skipped": skipped,
+                "entries": [e.to_dict() for e in entries],
+            }
+            if args.json:
+                out.write(json.dumps(payload, indent=2) + "\n")
+            else:
+                out.write(f"Applied {len(applied)} action(s) using {model_used} (run {run_id}).\n")
+            return 0
+    except LockBusyError:
+        if args.json:
+            out.write(json.dumps({"error": "Another macsweep run is already active."}) + "\n")
+        return 1
+
+
+def _handle_chats(args: argparse.Namespace, store: StateStore, out: TextIO) -> int:
+    chats = store.load_chats()
+    if args.delete_id:
+        try:
+            with store.acquire_lock():
+                chats = [c for c in store.load_chats() if c.get("id") != args.delete_id]
+                store.save_chats(chats)
+        except LockBusyError:
+            if args.json:
+                out.write(json.dumps({"error": "Another macsweep run is already active."}) + "\n")
+            return 1
+    if args.json:
+        out.write(json.dumps({"chats": chats}, indent=2) + "\n")
+    else:
+        out.write(f"{len(chats)} saved conversation(s)\n")
+    return 0
+
+
+def _trash_app_via_finder(app_path: Path) -> bool:
+    """Move an app in /Applications to macOS Trash via Finder AppleScript (prompts Touch ID if needed)."""
+    escaped = str(app_path).replace("\\", "\\\\").replace('"', '\\"')
+    script = f'tell application "Finder" to delete POSIX file "{escaped}"'
+    try:
+        subprocess.run(["osascript", "-e", script], check=False, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return not app_path.exists()
+
+
+def _path_item_kind(path_str: str, fallback_src: str = "") -> str:
+    p = Path(path_str) if path_str else Path(fallback_src)
+    if p.suffix.lower() == ".app":
+        return "app"
+    if p.exists() and p.is_dir():
+        return "folder"
+    return "file"
+
+
+def _handle_chat(
+    args: argparse.Namespace,
+    home: Path,
+    app_dirs: Sequence[Path],
+    store: StateStore,
+    now: float,
+    out: TextIO,
+) -> int:
+    try:
+        with store.acquire_lock():
+            state = store.load()
+            guard = SafetyGuard(home, keep_paths=state.get("keep_paths", []))
+            chats = store.load_chats()
+            chat_id = args.chat_id or uuid.uuid4().hex[:10]
+            existing = next((c for c in chats if c.get("id") == chat_id), None)
+            is_new_chat = existing is None
+            if existing is None:
+                fallback_title = args.message.strip()[:48] or "New Chat"
+                existing = {
+                    "id": chat_id,
+                    "title": fallback_title,
+                    "created_at": now,
+                    "updated_at": now,
+                    "messages": [],
+                }
+                chats.insert(0, existing)
+
+            history_msgs = [
+                {"role": str(m.get("role", "")), "content": str(m.get("content", ""))}
+                for m in existing.get("messages", [])
+                if isinstance(m, dict)
+            ]
+
+            try:
+                agent_res = chat_with_local_ai(
+                    history_msgs,
+                    args.message,
+                    home,
+                    guard,
+                    app_dirs=app_dirs,
+                    model=args.model,
+                )
+            except RuntimeError as exc:
+                if args.json:
+                    out.write(json.dumps({"error": str(exc)}) + "\n")
+                else:
+                    out.write(f"Chat failed: {exc}\n")
+                return 1
+
+            if agent_res.title and (is_new_chat or not existing.get("messages")):
+                existing["title"] = agent_res.title
+
+            run_id = uuid.uuid4().hex[:12]
+            modified_files: List[Dict[str, object]] = []
+            skipped = list(agent_res.skipped)
+            all_findings = list(agent_res.findings)
+
+            # 1. Create any newly requested folders safely.
+            for folder_path in agent_res.mkdir_paths:
+                existed = folder_path.exists()
+                try:
+                    folder_path.mkdir(parents=True, exist_ok=True)
+                    if not existed:
+                        modified_files.append(
+                            {
+                                "action": "mkdir",
+                                "src": str(folder_path),
+                                "dest": str(folder_path),
+                                "file_name": folder_path.name,
+                                "size_bytes": 0,
+                                "kind": "folder",
+                            }
+                        )
+                except OSError as exc:
+                    skipped.append(f"Could not create folder {folder_path}: {exc}")
+
+            # 2. Uninstall requested non-system apps via Finder Trash + queue their ~/Library leftovers.
+            installed_apps = scan_installed_apps(app_dirs, now, []) if agent_res.uninstall_apps else {}
+            for app_path in agent_res.uninstall_apps:
+                if not app_path.exists():
+                    continue
+                app_size = measure_path_size(app_path)
+                app_name, bundle_id = read_app_bundle_info(app_path, [])
+                rec = AppRecord(name=app_name, path=str(app_path), bundle_id=bundle_id, last_seen=now)
+                active_bids = {
+                    r.bundle_id.lower()
+                    for r in installed_apps.values()
+                    if r.bundle_id and r.path != str(app_path)
+                }
+                for lp, kind, lbl in find_app_library_paths(rec, home, guard, active_bids):
+                    all_findings.append(
+                        Finding(
+                            path=lp,
+                            tier=ActionTier.SAFE_JUNK,
+                            action=kind,
+                            rule="removed_app_leftover",
+                            reason=f"Leftover {lbl} from uninstalled app {app_name}",
+                            size_bytes=measure_path_size(lp),
+                        )
+                    )
+                if _trash_app_via_finder(app_path):
+                    modified_files.append(
+                        {
+                            "action": "uninstall_app",
+                            "src": str(app_path),
+                            "dest": None,
+                            "file_name": app_path.name,
+                            "size_bytes": app_size,
+                            "kind": "app",
+                        }
+                    )
+                else:
+                    skipped.append(f"Could not move {app_path.name} to Trash (permission denied or canceled)")
+
+            # 3. Apply all reversible moves / removals via apply_findings.
+            entries = apply_findings(all_findings, guard, store, home, dry_run=False, now=now, run_id=run_id)
+            applied = [e for e in entries if e.status == "applied"]
+            for e in applied:
+                modified_files.append(
+                    {
+                        "action": e.action,
+                        "src": e.src,
+                        "dest": e.dest,
+                        "file_name": Path(e.src).name,
+                        "size_bytes": e.size_bytes,
+                        "kind": _path_item_kind(e.dest or "", e.src),
+                    }
+                )
+
+            user_msg = {
+                "id": uuid.uuid4().hex[:10],
+                "role": "user",
+                "content": args.message,
+                "timestamp": now,
+                "modified_files": [],
+                "skipped": [],
+                "agent_steps": [],
+                "run_id": None,
+                "model": None,
+            }
+            assistant_msg = {
+                "id": uuid.uuid4().hex[:10],
+                "role": "assistant",
+                "content": agent_res.reply,
+                "timestamp": time.time(),
+                "modified_files": modified_files,
+                "skipped": skipped,
+                "agent_steps": agent_res.agent_steps,
+                "run_id": run_id if applied else None,
+                "model": agent_res.model,
+            }
+            existing["messages"] = list(existing.get("messages", [])) + [user_msg, assistant_msg]
+            existing["updated_at"] = assistant_msg["timestamp"]
+            chats = [existing] + [c for c in chats if c.get("id") != chat_id]
+            store.save_chats(chats[:30])
+
+            payload = {
+                "chat": existing,
+                "applied_count": len(modified_files),
+                "run_id": run_id if applied else None,
+            }
+            if args.json:
+                out.write(json.dumps(payload, indent=2) + "\n")
+            else:
+                out.write(f"{agent_res.reply}\n")
+            return 0
+    except LockBusyError:
+        if args.json:
+            out.write(json.dumps({"error": "Another macsweep run is already active."}) + "\n")
+        return 1
 
 
 def _handle_status(store: StateStore, home: Path, out: TextIO, as_json: bool = False) -> int:
@@ -739,6 +1181,17 @@ def _handle_status(store: StateStore, home: Path, out: TextIO, as_json: bool = F
         except OSError:
             log_tail = []
 
+    disk_total = 0
+    disk_used = 0
+    disk_free = 0
+    try:
+        usage = shutil.disk_usage(home)
+        disk_total = usage.total
+        disk_used = usage.used
+        disk_free = usage.free
+    except OSError:
+        pass
+
     if as_json:
         payload = {
             "version": __version__,
@@ -747,10 +1200,15 @@ def _handle_status(store: StateStore, home: Path, out: TextIO, as_json: bool = F
             "confirmed_removed_apps": len(state.get("confirmed_removed_apps", {})),
             "quarantined_runs": q_runs,
             "quarantine_bytes": q_bytes,
+            "disk_total_bytes": disk_total,
+            "disk_used_bytes": disk_used,
+            "disk_free_bytes": disk_free,
             "keep_paths": list(state.get("keep_paths", [])),
-            "snoozed_count": len(state.get("snoozed", {})),
+            "snoozed_count": len(store.list_snoozed_items(state, time.time())),
+            "snoozed_items": store.list_snoozed_items(state, time.time()),
             "last_auto_run_at": float(state.get("last_auto_run_at", 0.0)),
             "launch_agent_installed": plist_path.exists(),
+            "startup_agents": list_startup_agents(home),
             "ollama_models": list_local_models(),
             "log_tail": log_tail,
         }

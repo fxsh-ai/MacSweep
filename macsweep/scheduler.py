@@ -59,7 +59,7 @@ def build_launch_agent_plist(
         "WatchPaths": watch_paths,
         "StartInterval": 3600,
         "StartCalendarInterval": {"Weekday": 0, "Hour": 10, "Minute": 0},
-        "ThrottleInterval": 300,
+        "ThrottleInterval": 15,
         "StandardOutPath": log_path,
         "StandardErrorPath": log_path,
         "RunAtLoad": False,
@@ -154,13 +154,14 @@ def send_macos_notification(title: str, message: str) -> bool:
 def decide_and_notify(
     state: Dict[str, object],
     review_items: Sequence[Finding],
-    quarantined_bytes: int,
+    cleaned_bytes: int,
     organized_count: int,
     policy: Policy,
     now: float,
     notify_fn: NotifyFn = send_macos_notification,
+    removed_app_names: Sequence[str] = (),
 ) -> Optional[str]:
-    """Send at most one quiet notification when warranted; only mark notified on delivery success."""
+    """Send at most one quiet notification when warranted; immediate banner on deleted-app cleanup."""
     notified_set = set(state.get("notified_fingerprints", []))
     urgent_new = [item for item in review_items if item.urgent and item.fingerprint not in notified_set]
     unnotified = [item for item in review_items if item.fingerprint not in notified_set]
@@ -170,18 +171,24 @@ def decide_and_notify(
     fps_to_mark: set = set()
     update_digest_ts = False
 
-    if urgent_new:
+    if removed_app_names and cleaned_bytes > 0:
+        names = ", ".join(removed_app_names[:2])
+        message = (
+            f"Cleaned {format_bytes(cleaned_bytes)} of leftovers from {names}. "
+            "Open MacSweep anytime to undo."
+        )
+    elif urgent_new:
         total = format_bytes(sum(i.size_bytes for i in urgent_new))
         message = (
-            f"Detected uninstalled app leftovers ({len(urgent_new)} items, {total}). "
-            "Run 'macsweep review' when ready."
+            f"Found leftovers from a deleted app ({len(urgent_new)} items, {total}). "
+            "Open MacSweep to review."
         )
         fps_to_mark = {i.fingerprint for i in urgent_new}
-    elif quarantined_bytes >= policy.auto_quarantined_notify_min_bytes:
+    elif cleaned_bytes >= policy.auto_quarantined_notify_min_bytes:
         extra = f" and organized {organized_count} file(s)" if organized_count else ""
         message = (
-            f"Quarantined {format_bytes(quarantined_bytes)} of safe junk{extra} "
-            "(undoable for 14d; moves to Trash automatically)."
+            f"Cleaned {format_bytes(cleaned_bytes)} of junk{extra}. "
+            "Undoable in MacSweep for 14 days."
         )
     elif (
         unnotified
@@ -193,8 +200,7 @@ def decide_and_notify(
     ):
         total = format_bytes(sum(i.size_bytes for i in unnotified))
         message = (
-            f"{len(unnotified)} items ({total}) waiting for quick review. "
-            "Run 'macsweep review' to approve or keep."
+            f"{len(unnotified)} item(s) ({total}) waiting for your decision in MacSweep."
         )
         fps_to_mark = {i.fingerprint for i in unnotified}
         update_digest_ts = True
@@ -202,7 +208,7 @@ def decide_and_notify(
     if message is None:
         return None
 
-    delivered = notify_fn("macsweep", message)
+    delivered = notify_fn("MacSweep", message)
     if not delivered:
         return None
 

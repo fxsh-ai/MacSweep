@@ -132,10 +132,13 @@ class ScannerRulesTests(unittest.TestCase):
             d.mkdir(parents=True)
             (d / "bin").write_bytes(b"b" * 1024)
 
-        # Puppeteer cache -> REVIEW
+        # Puppeteer cache (>14d old) -> auto-cleaned SAFE_JUNK
         pup = self.home / ".cache/puppeteer"
         pup.mkdir(parents=True)
-        (pup / "chrome.bin").write_bytes(b"c" * 2048)
+        pup_bin = pup / "chrome.bin"
+        pup_bin.write_bytes(b"c" * 2048)
+        _set_age(pup_bin, self.now, 20)
+        _set_age(pup, self.now, 20)
 
         policy = Policy(
             npm_cache_min_bytes=1024,

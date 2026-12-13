@@ -94,13 +94,13 @@ def _make_entry(
 
 
 def _quarantine_move(path: Path, quarantine_run_dir: Path) -> Tuple[bool, Optional[Path], Optional[str]]:
-    """Move path into macsweep's readable quarantine folder so undo never depends on ~/.Trash."""
+    """Move path into macsweep's readable undo folder so undo never depends on ~/.Trash."""
     try:
         quarantine_run_dir.mkdir(parents=True, exist_ok=True)
         dest = resolve_non_colliding_dest(quarantine_run_dir / path.name)
         shutil.move(str(path), str(dest))
         return True, dest, None
-    except OSError as exc:
+    except (OSError, shutil.Error) as exc:
         return False, None, str(exc)
 
 
@@ -151,6 +151,13 @@ def apply_findings(
             if finding.action == ActionKind.UNLOAD_AND_TRASH:
                 bootout_fn(finding.path, finding.launchd_label)
             ok, q_dest, err = _quarantine_move(finding.path, quarantine_run_dir)
+            if not ok and (finding.path.exists() or finding.path.is_symlink()):
+                # macOS sandbox Containers block rename/move; fall back to Finder Trash (/usr/bin/trash -s).
+                ok_trash, err_trash = macos_trash_strict(finding.path)
+                if ok_trash:
+                    ok, q_dest, err = True, None, None
+                else:
+                    err = err_trash or err
             entries.append(
                 _make_entry(effective_run_id, ts, finding, "applied" if ok else "failed", q_dest, err)
             )
