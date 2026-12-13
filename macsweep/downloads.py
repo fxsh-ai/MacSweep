@@ -3,14 +3,27 @@
 from __future__ import annotations
 
 import re
+import time
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
-from macsweep.apps import match_installer_to_app
-from macsweep.models import ActionKind, ActionTier, AppRecord, Finding, Policy, format_bytes
-from macsweep.safety import SafetyGuard, is_empty_dir, measure_path_size, safe_iterdir, safe_mtime
-from macsweep.state import make_fingerprint
+from macsweep.apps import match_installer_to_app, normalize_token, read_app_bundle_info
+from macsweep.executor import apply_findings
+from macsweep.models import ActionKind, ActionTier, AppRecord, Finding, JournalEntry, Policy, format_bytes
+from macsweep.safety import (
+    MountedDiskImage,
+    SafetyGuard,
+    detach_disk_image,
+    is_empty_dir,
+    list_mounted_disk_image_details,
+    list_mounted_disk_images,
+    measure_path_size,
+    safe_iterdir,
+    safe_mtime,
+)
+from macsweep.state import StateStore, make_fingerprint
 
 DUP_PAREN_RE = re.compile(r"^(?P<base>.+?)\s+\(\d+\)(?P<ext>\.[^.]+)$")
 DUP_SPACE_BEFORE_EXT_RE = re.compile(r"^(?P<base>.+?)\s+\d+(?P<ext>\.[^.]+)$")
@@ -428,3 +441,207 @@ def scan_downloads(
 
     findings.extend(_scan_organized_subfolders(downloads, guard, policy, now, warnings))
     return findings
+
+
+@dataclass(frozen=True)
+class DmgCleanupResult:
+    """Summary of installer DMGs auto-ejected and quarantined after an app install."""
+
+    entries: List[JournalEntry]
+    cleaned_names: List[str]
+    cleaned_bytes: int
+    ejected_count: int
+    installed_app_names: List[str]
+
+
+def _match_mounted_volume_to_apps(
+    mount_points: Sequence[Path],
+    newly_installed: Sequence[AppRecord],
+) -> Optional[AppRecord]:
+    """Match a mounted DMG volume to a newly installed app by inspecting top-level .app bundles."""
+    by_bundle_id: Dict[str, AppRecord] = {
+        rec.bundle_id.lower(): rec for rec in newly_installed if rec.bundle_id
+    }
+    by_token: Dict[str, AppRecord] = {}
+    for rec in newly_installed:
+        for tok in (normalize_token(rec.name), normalize_token(Path(rec.path).stem)):
+            if len(tok) >= 3:
+                by_token[tok] = rec
+
+    for mp in mount_points:
+        if not mp.is_dir():
+            continue
+        for child in safe_iterdir(mp, []):
+            if child.suffix != ".app" or not child.is_dir():
+                continue
+            app_name, bundle_id = read_app_bundle_info(child, [])
+            if bundle_id and bundle_id.lower() in by_bundle_id:
+                return by_bundle_id[bundle_id.lower()]
+            for tok in (normalize_token(app_name), normalize_token(child.stem)):
+                if tok in by_token:
+                    return by_token[tok]
+    return None
+
+
+def _detach_with_retries(
+    img: MountedDiskImage,
+    detach_fn: Callable[[Union[Path, str]], bool],
+    sleep_fn: Callable[[float], None],
+    retries: int,
+    retry_delay: float,
+) -> bool:
+    """Try to eject a DMG without forcing, preferring its whole-disk dev-entry when available."""
+    targets: Sequence[Union[Path, str]] = (img.dev_entries[0],) if img.dev_entries else img.mount_points
+    if not targets:
+        return False
+    for target in targets:
+        detached = False
+        for attempt in range(max(1, retries)):
+            if detach_fn(target):
+                detached = True
+                break
+            if attempt + 1 < retries:
+                sleep_fn(retry_delay)
+        if not detached:
+            return False
+    return True
+
+
+def cleanup_installed_app_dmgs(
+    newly_installed: Sequence[AppRecord],
+    home: Path,
+    guard: SafetyGuard,
+    store: StateStore,
+    now: float,
+    mounted_details: Optional[Sequence[MountedDiskImage]] = None,
+    detach_fn: Callable[[Union[Path, str]], bool] = detach_disk_image,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    detach_retries: int = 3,
+    detach_retry_delay: float = 2.0,
+) -> DmgCleanupResult:
+    """Auto-eject (if needed) and quarantine .dmg installers matching newly installed apps."""
+    if not newly_installed:
+        return DmgCleanupResult([], [], 0, 0, [])
+
+    resolved_home = home.resolve()
+    search_dirs: Set[Path] = {
+        (resolved_home / "Downloads").resolve(),
+        (resolved_home / "Desktop").resolve(),
+    }
+    newly_map: Dict[str, AppRecord] = {rec.path: rec for rec in newly_installed}
+
+    details = list(mounted_details) if mounted_details is not None else list_mounted_disk_image_details()
+    remaining_mounted: Set[Path] = set(guard.mounted_images) | {img.image_path for img in details}
+
+    candidates: List[Tuple[Path, AppRecord, bool]] = []
+    seen_paths: Set[Path] = set()
+
+    # 1. Mounted DMGs in Downloads/Desktop: inspect volume .app bundles first, then filename.
+    for img in details:
+        dmg_path = img.image_path
+        if dmg_path.suffix.lower() != ".dmg" or dmg_path.parent.resolve() not in search_dirs:
+            continue
+        if not dmg_path.is_file() or dmg_path.is_symlink():
+            continue
+
+        matched_app = _match_mounted_volume_to_apps(img.mount_points, newly_installed)
+        if matched_app is None:
+            matched_app = match_installer_to_app(dmg_path.name, newly_map)
+        if matched_app is None:
+            continue
+
+        # Enforce all non-mount safety rules (keep list, git repos, home boundary) before ejecting.
+        pre_eject_guard = SafetyGuard(
+            home,
+            keep_paths=(str(p) for p in guard.keep_paths),
+            mounted_images=remaining_mounted - {dmg_path},
+        )
+        if pre_eject_guard.block_reason(dmg_path) is not None:
+            continue
+
+        if _detach_with_retries(img, detach_fn, sleep_fn, detach_retries, detach_retry_delay):
+            remaining_mounted.discard(dmg_path)
+            seen_paths.add(dmg_path)
+            candidates.append((dmg_path, matched_app, True))
+
+    # 2. Already-unmounted DMGs in Downloads/Desktop matching newly installed apps.
+    unmounted_guard = SafetyGuard(
+        home,
+        keep_paths=(str(p) for p in guard.keep_paths),
+        mounted_images=remaining_mounted,
+    )
+    for directory in sorted(search_dirs):
+        if not directory.is_dir():
+            continue
+        for entry in safe_iterdir(directory, []):
+            resolved = entry.resolve() if entry.exists() else entry
+            if (
+                resolved in seen_paths
+                or not entry.is_file()
+                or entry.is_symlink()
+                or entry.suffix.lower() != ".dmg"
+            ):
+                continue
+            if unmounted_guard.block_reason(entry) is not None:
+                continue
+            matched_app = match_installer_to_app(entry.name, newly_map)
+            if matched_app is None:
+                continue
+            seen_paths.add(resolved)
+            candidates.append((entry, matched_app, False))
+
+    if not candidates:
+        return DmgCleanupResult([], [], 0, 0, [])
+
+    findings: List[Finding] = []
+    ejected_by_src: Dict[str, bool] = {}
+    app_by_src: Dict[str, str] = {}
+    for dmg_path, matched_app, was_ejected in candidates:
+        size = measure_path_size(dmg_path)
+        mtime = safe_mtime(dmg_path)
+        findings.append(
+            Finding(
+                path=dmg_path,
+                tier=ActionTier.SAFE_JUNK,
+                action=ActionKind.TRASH,
+                rule="installed_app_dmg",
+                reason=f"Installer DMG for newly installed app ({matched_app.name})",
+                size_bytes=size,
+                fingerprint=make_fingerprint(dmg_path, size, mtime, rule="installed_app_dmg", is_dir=False),
+                urgent=True,
+            )
+        )
+        ejected_by_src[str(dmg_path)] = was_ejected
+        app_by_src[str(dmg_path)] = matched_app.name
+
+    # Re-verify mounted images from macOS before moving when running live.
+    live_mounted = list_mounted_disk_images() if mounted_details is None else remaining_mounted
+    exec_guard = SafetyGuard(
+        home,
+        keep_paths=(str(p) for p in guard.keep_paths),
+        mounted_images=live_mounted,
+    )
+    entries = apply_findings(findings, exec_guard, store, home, dry_run=False, now=now)
+
+    cleaned_names: List[str] = []
+    cleaned_bytes = 0
+    ejected_count = 0
+    installed_names: List[str] = []
+    for entry in entries:
+        if entry.status != "applied":
+            continue
+        cleaned_names.append(Path(entry.src).name)
+        cleaned_bytes += entry.size_bytes
+        if ejected_by_src.get(entry.src):
+            ejected_count += 1
+        app_name = app_by_src.get(entry.src)
+        if app_name and app_name not in installed_names:
+            installed_names.append(app_name)
+
+    return DmgCleanupResult(
+        entries=entries,
+        cleaned_names=cleaned_names,
+        cleaned_bytes=cleaned_bytes,
+        ejected_count=ejected_count,
+        installed_app_names=installed_names,
+    )

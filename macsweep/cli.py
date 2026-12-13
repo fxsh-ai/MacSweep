@@ -13,8 +13,15 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, TextIO
 
 from macsweep import __version__
-from macsweep.apps import find_app_library_paths, find_removed_app_leftovers, read_app_bundle_info, scan_installed_apps
+from macsweep.apps import (
+    find_app_library_paths,
+    find_newly_installed_apps,
+    find_removed_app_leftovers,
+    read_app_bundle_info,
+    scan_installed_apps,
+)
 from macsweep.clutter import list_startup_agents
+from macsweep.downloads import cleanup_installed_app_dmgs
 from macsweep.executor import apply_findings, list_history, purge_quarantine, undo_last_run
 from macsweep.explain import explain_finding
 from macsweep.models import ActionKind, ActionTier, AppRecord, Finding, Policy, ScanReport, format_bytes
@@ -247,8 +254,9 @@ def build_parser() -> argparse.ArgumentParser:
     clean_p.add_argument("--json", action="store_true", help="Output JSON.")
 
     sub.add_parser("auto", help="Automated upkeep run used by the macOS LaunchAgent.")
-    check_apps_p = sub.add_parser("check-apps", help="Fast check for newly deleted apps and clean their leftovers.")
+    check_apps_p = sub.add_parser("check-apps", help="Fast check for newly installed/deleted apps and clean DMGs or leftovers.")
     check_apps_p.add_argument("--grace", type=int, default=0, help="Grace window in seconds (default 0 after watcher debounce).")
+    check_apps_p.add_argument("--no-notify", action="store_true", help="Skip osascript notification (used when MacSweep.app posts native notifications).")
     check_apps_p.add_argument("--json", action="store_true", help="Output JSON.")
     sub.add_parser("review", help="Interactive triage for ambiguous items.")
 
@@ -390,7 +398,17 @@ def main(
     if args.command == "auto":
         return _handle_auto(resolved_home, resolved_apps, store, cfg, ts, out)
     if args.command == "check-apps":
-        return _handle_check_apps(resolved_home, resolved_apps, store, cfg, ts, args.grace, args.json, out)
+        return _handle_check_apps(
+            resolved_home,
+            resolved_apps,
+            store,
+            cfg,
+            ts,
+            args.grace,
+            args.json,
+            out,
+            notify=not args.no_notify,
+        )
     return 1
 
 
@@ -558,6 +576,9 @@ def _handle_auto(
             guard = SafetyGuard(home, keep_paths=state.get("keep_paths", []))
             confirmed = _confirmed_records_from_state(state)
             report, current_apps = run_full_scan(home, app_dirs, guard, policy, now, confirmed)
+            known_before = dict(state.get("known_apps", {}))
+            newly_installed = find_newly_installed_apps(known_before, current_apps, now)
+            dmg_result = cleanup_installed_app_dmgs(newly_installed, home, guard, store, now)
             newly_confirmed = store.update_app_snapshot(
                 state, current_apps, now, policy.app_removal_grace_seconds
             )
@@ -574,9 +595,14 @@ def _handle_auto(
                 confirmed = _confirmed_records_from_state(state)
                 report, _ = run_full_scan(home, app_dirs, guard, policy, now, confirmed)
 
-            targets = report.by_tier(ActionTier.SAFE_JUNK) + report.by_tier(ActionTier.ORGANIZE)
+            cleaned_dmg_paths = {e.src for e in dmg_result.entries if e.status == "applied"}
+            targets = [
+                f
+                for f in report.by_tier(ActionTier.SAFE_JUNK) + report.by_tier(ActionTier.ORGANIZE)
+                if str(f.path) not in cleaned_dmg_paths
+            ]
             entries = apply_findings(targets, guard, store, home, dry_run=False, now=now)
-            quarantined = sum(
+            quarantined = dmg_result.cleaned_bytes + sum(
                 e.size_bytes for e in entries if e.status == "applied" and e.action != ActionKind.MOVE.value
             )
             organized = sum(
@@ -595,6 +621,10 @@ def _handle_auto(
                 policy,
                 now,
                 removed_app_names=removed_names,
+                cleaned_dmg_names=dmg_result.cleaned_names,
+                cleaned_dmg_bytes=dmg_result.cleaned_bytes,
+                ejected_dmgs=dmg_result.ejected_count > 0,
+                installed_app_names=dmg_result.installed_app_names,
             )
             store.merge_and_save(
                 {
@@ -627,6 +657,7 @@ def _handle_check_apps(
     grace_seconds: int,
     as_json: bool,
     out: TextIO,
+    notify: bool = True,
 ) -> int:
     try:
         with store.acquire_lock():
@@ -634,6 +665,9 @@ def _handle_check_apps(
             guard = SafetyGuard(home, keep_paths=state.get("keep_paths", []))
             warnings: List[str] = []
             current_apps = scan_installed_apps(app_dirs, now, warnings)
+            known_before = dict(state.get("known_apps", {}))
+            newly_installed = find_newly_installed_apps(known_before, current_apps, now)
+            dmg_result = cleanup_installed_app_dmgs(newly_installed, home, guard, store, now)
             # First pass marks missing apps pending; if grace_seconds == 0, confirm immediately.
             newly = store.update_app_snapshot(state, current_apps, now, grace_seconds)
             if grace_seconds == 0 and state.get("pending_removed_apps"):
@@ -647,7 +681,7 @@ def _handle_check_apps(
             removed_names = [rec.name for rec in removed_records]
 
             note = None
-            if removed_names and cleaned_count > 0:
+            if notify and ((removed_names and cleaned_count > 0) or dmg_result.cleaned_names):
                 note = decide_and_notify(
                     state,
                     [],
@@ -656,6 +690,10 @@ def _handle_check_apps(
                     policy,
                     now,
                     removed_app_names=removed_names,
+                    cleaned_dmg_names=dmg_result.cleaned_names,
+                    cleaned_dmg_bytes=dmg_result.cleaned_bytes,
+                    ejected_dmgs=dmg_result.ejected_count > 0,
+                    installed_app_names=dmg_result.installed_app_names,
                 )
 
             store.merge_and_save(
@@ -670,18 +708,37 @@ def _handle_check_apps(
                 "removed_apps": removed_names,
                 "cleaned_count": cleaned_count,
                 "cleaned_bytes": cleaned_bytes,
+                "cleaned_dmgs": dmg_result.cleaned_names,
+                "cleaned_dmg_bytes": dmg_result.cleaned_bytes,
+                "ejected_dmgs": dmg_result.ejected_count > 0,
+                "installed_apps": dmg_result.installed_app_names,
                 "notified": bool(note),
             }
             if as_json:
                 out.write(json.dumps(payload, indent=2) + "\n")
             else:
                 out.write(
-                    f"check-apps: removed={removed_names}, cleaned={cleaned_count} ({format_bytes(cleaned_bytes)})\n"
+                    f"check-apps: removed={removed_names}, cleaned={cleaned_count} ({format_bytes(cleaned_bytes)}), "
+                    f"dmgs={dmg_result.cleaned_names} ({format_bytes(dmg_result.cleaned_bytes)})\n"
                 )
             return 0
     except LockBusyError:
         if as_json:
-            out.write(json.dumps({"removed_apps": [], "cleaned_count": 0, "cleaned_bytes": 0, "notified": False}) + "\n")
+            out.write(
+                json.dumps(
+                    {
+                        "removed_apps": [],
+                        "cleaned_count": 0,
+                        "cleaned_bytes": 0,
+                        "cleaned_dmgs": [],
+                        "cleaned_dmg_bytes": 0,
+                        "ejected_dmgs": False,
+                        "installed_apps": [],
+                        "notified": False,
+                    }
+                )
+                + "\n"
+            )
         return 0
 
 

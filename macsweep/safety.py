@@ -6,8 +6,9 @@ import fnmatch
 import os
 import plistlib
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, List, Optional, Set, Tuple
+from typing import Iterable, List, Optional, Set, Tuple, Union
 from xml.parsers.expat import ExpatError
 
 PROTECTED_HOME_REL_PATHS: Tuple[str, ...] = (
@@ -137,8 +138,17 @@ def matches_sensitive_name(name: str) -> bool:
     return any(fnmatch.fnmatch(lower, pat) for pat in PROTECTED_FILENAME_PATTERNS)
 
 
-def list_mounted_disk_images() -> Set[Path]:
-    """Query macOS hdiutil for currently mounted disk image source paths."""
+@dataclass(frozen=True)
+class MountedDiskImage:
+    """Metadata for a currently attached/mounted macOS disk image."""
+
+    image_path: Path
+    mount_points: Tuple[Path, ...]
+    dev_entries: Tuple[str, ...] = ()
+
+
+def list_mounted_disk_image_details() -> List[MountedDiskImage]:
+    """Query macOS hdiutil for currently attached/mounted disk images, mount points, and devices."""
     try:
         proc = subprocess.run(
             ["/usr/bin/hdiutil", "info", "-plist"],
@@ -147,20 +157,57 @@ def list_mounted_disk_images() -> Set[Path]:
             timeout=5,
         )
     except (OSError, subprocess.SubprocessError):
-        return set()
+        return []
     if proc.returncode != 0 or not proc.stdout:
-        return set()
+        return []
     try:
         payload = plistlib.loads(proc.stdout)
     except (plistlib.InvalidFileException, ExpatError, ValueError, TypeError):
-        return set()
+        return []
 
-    mounted: Set[Path] = set()
+    details: List[MountedDiskImage] = []
     for image in payload.get("images", []):
         image_path = image.get("image-path")
-        if isinstance(image_path, str) and image_path:
-            mounted.add(Path(image_path).resolve())
-    return mounted
+        if not isinstance(image_path, str) or not image_path:
+            continue
+        mount_points: List[Path] = []
+        dev_entries: List[str] = []
+        for entity in image.get("system-entities", []):
+            if not isinstance(entity, dict):
+                continue
+            mp = entity.get("mount-point")
+            if isinstance(mp, str) and mp:
+                mount_points.append(Path(mp))
+            dev = entity.get("dev-entry")
+            if isinstance(dev, str) and dev and dev not in dev_entries:
+                dev_entries.append(dev)
+        details.append(
+            MountedDiskImage(
+                image_path=Path(image_path).resolve(),
+                mount_points=tuple(mount_points),
+                dev_entries=tuple(dev_entries),
+            )
+        )
+    return details
+
+
+def list_mounted_disk_images() -> Set[Path]:
+    """Query macOS hdiutil for currently mounted disk image source paths."""
+    return {img.image_path for img in list_mounted_disk_image_details()}
+
+
+def detach_disk_image(target: Union[Path, str]) -> bool:
+    """Safely eject a disk image by device or mount point without forcing (fails cleanly if busy)."""
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/hdiutil", "detach", str(target)],
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 class SafetyGuard:

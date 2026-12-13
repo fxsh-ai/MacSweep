@@ -583,6 +583,47 @@ def find_known_app_orphans(
     return findings
 
 
+def find_newly_installed_apps(
+    known_apps_raw: Dict[str, object],
+    current_apps: Dict[str, AppRecord],
+    now: float,
+    recent_window_seconds: float = 120.0,
+) -> List[AppRecord]:
+    """Return non-system apps newly added (or just overwritten) compared to the saved snapshot."""
+    if not known_apps_raw:
+        return []
+
+    known_bundle_ids: Set[str] = set()
+    for info in known_apps_raw.values():
+        if isinstance(info, dict) and info.get("bundle_id"):
+            known_bundle_ids.add(str(info["bundle_id"]).lower())
+
+    newly_installed: List[AppRecord] = []
+    for path_str, rec in current_apps.items():
+        if path_str.startswith("/System/") or (
+            rec.bundle_id and rec.bundle_id.lower().startswith("com.apple.")
+        ):
+            continue
+
+        known_info = known_apps_raw.get(path_str)
+        if known_info is None:
+            if rec.bundle_id and rec.bundle_id.lower() in known_bundle_ids:
+                continue
+            newly_installed.append(rec)
+            continue
+
+        if isinstance(known_info, dict):
+            last_seen = float(known_info.get("last_seen", now))
+            try:
+                ctime = Path(path_str).lstat().st_ctime
+            except OSError:
+                continue
+            if ctime > last_seen and 0.0 <= (now - ctime) <= recent_window_seconds:
+                newly_installed.append(rec)
+
+    return newly_installed
+
+
 def _read_launchd_label(plist_path: Path) -> Optional[str]:
     try:
         with open(plist_path, "rb") as handle:

@@ -1629,35 +1629,7 @@ struct SettingsView: View {
                         )
                         .disabled(store.isBusy)
 
-                        Text("Watching \(store.status?.trackedApps ?? 0) apps. When you delete an app, MacSweep cleans its hidden leftovers and notifies you.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                SurfaceCard {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("Finder Quit & Delete Popup")
-                                .font(.headline)
-                            Spacer()
-                            if store.accessibilityGranted {
-                                Text("Enabled")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.green)
-                            } else {
-                                Button("Enable Accessibility") {
-                                    FinderOpenAppWatcher.requestAccessibilityPermission()
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                            }
-                        }
-                        Text(
-                            store.accessibilityGranted
-                                ? "Active. When Finder says an app can't be trashed because it's open, MacSweep shows a floating Quit & Delete button directly underneath it."
-                                : "Required to detect Finder's 'can't be moved to Trash because it's open' popup. If MacSweep is already listed in Accessibility, remove it (-) and add ~/Applications/MacSweep.app again."
-                        )
+                        Text("Watching \(store.status?.trackedApps ?? 0) apps. Auto-ejects and cleans .dmg installers after you install an app, and cleans hidden leftovers when you delete one.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

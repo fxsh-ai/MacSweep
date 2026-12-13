@@ -160,8 +160,12 @@ def decide_and_notify(
     now: float,
     notify_fn: NotifyFn = send_macos_notification,
     removed_app_names: Sequence[str] = (),
+    cleaned_dmg_names: Sequence[str] = (),
+    cleaned_dmg_bytes: int = 0,
+    ejected_dmgs: bool = False,
+    installed_app_names: Sequence[str] = (),
 ) -> Optional[str]:
-    """Send at most one quiet notification when warranted; immediate banner on deleted-app cleanup."""
+    """Send at most one quiet notification when warranted; immediate banner on app install/uninstall cleanup."""
     notified_set = set(state.get("notified_fingerprints", []))
     urgent_new = [item for item in review_items if item.urgent and item.fingerprint not in notified_set]
     unnotified = [item for item in review_items if item.fingerprint not in notified_set]
@@ -175,6 +179,19 @@ def decide_and_notify(
         names = ", ".join(removed_app_names[:2])
         message = (
             f"Cleaned {format_bytes(cleaned_bytes)} of leftovers from {names}. "
+            "Open MacSweep anytime to undo."
+        )
+    elif cleaned_dmg_names:
+        verb = "Ejected and cleaned" if ejected_dmgs else "Cleaned"
+        dmg_label = ", ".join(cleaned_dmg_names[:2])
+        app_suffix = (
+            f" after installing {', '.join(installed_app_names[:2])}"
+            if installed_app_names
+            else ""
+        )
+        size_part = f" ({format_bytes(cleaned_dmg_bytes)})" if cleaned_dmg_bytes > 0 else ""
+        message = (
+            f"{verb} {dmg_label}{size_part}{app_suffix}. "
             "Open MacSweep anytime to undo."
         )
     elif urgent_new:

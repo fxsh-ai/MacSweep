@@ -37,12 +37,20 @@ struct CheckAppsPayload: Codable {
     let removedApps: [String]
     let cleanedCount: Int
     let cleanedBytes: Int64
+    let cleanedDmgs: [String]?
+    let cleanedDmgBytes: Int64?
+    let ejectedDmgs: Bool?
+    let installedApps: [String]?
     let notified: Bool
 
     enum CodingKeys: String, CodingKey {
         case removedApps = "removed_apps"
         case cleanedCount = "cleaned_count"
         case cleanedBytes = "cleaned_bytes"
+        case cleanedDmgs = "cleaned_dmgs"
+        case cleanedDmgBytes = "cleaned_dmg_bytes"
+        case ejectedDmgs = "ejected_dmgs"
+        case installedApps = "installed_apps"
         case notified
     }
 }
@@ -168,14 +176,12 @@ final class MacSweepStore: ObservableObject {
     @Published var bannerMessage: String?
     @Published var bannerIsError: Bool = false
     @Published var bannerUndoRunId: String?
-    @Published var accessibilityGranted: Bool = FinderOpenAppWatcher.isAccessibilityGranted()
 
     private let decoder = JSONDecoder()
     private let processRegistry = ProcessRegistry()
     private let appWatcher = AppFolderWatcher()
     private let backgroundPoller = BackgroundPoller()
     private let notificationDelegate = NotificationDelegate()
-    private var finderWatcher: FinderOpenAppWatcher?
     private var notifiedReviewFingerprints: Set<String> = []
     private var terminateObserver: NSObjectProtocol?
 
@@ -184,9 +190,6 @@ final class MacSweepStore: ObservableObject {
         let watcher = appWatcher
         let poller = backgroundPoller
         UNUserNotificationCenter.current().delegate = notificationDelegate
-        let fw = FinderOpenAppWatcher(store: self)
-        self.finderWatcher = fw
-        fw.start()
         terminateObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
             object: nil,
@@ -195,7 +198,6 @@ final class MacSweepStore: ObservableObject {
             poller.stop()
             watcher.stop()
             registry.terminateAll()
-            Task { @MainActor in fw.stop() }
         }
         startAppFolderWatcher()
         startBackgroundPoller()
@@ -316,21 +318,39 @@ final class MacSweepStore: ObservableObject {
     }
 
     func checkDeletedAppsNow() async {
-        let res = await runCLI(["check-apps", "--grace", "0", "--json"])
+        let res = await runCLI(["check-apps", "--grace", "0", "--no-notify", "--json"])
         guard res.exitCode == 0,
-              let payload = try? decoder.decode(CheckAppsPayload.self, from: res.stdout),
-              !payload.removedApps.isEmpty
+              let payload = try? decoder.decode(CheckAppsPayload.self, from: res.stdout)
         else { return }
 
-        let names = payload.removedApps.joined(separator: ", ")
-        if payload.cleanedCount > 0 {
-            postMacNotification(
-                body: "Cleaned \(formatBytes(payload.cleanedBytes)) of leftovers from \(names). Open MacSweep to undo."
-            )
-        } else {
-            postMacNotification(body: "Detected deleted app (\(names)). No leftover files were found.")
+        let dmgs = payload.cleanedDmgs ?? []
+        guard !payload.removedApps.isEmpty || !dmgs.isEmpty else { return }
+
+        if !payload.removedApps.isEmpty {
+            let names = payload.removedApps.joined(separator: ", ")
+            if payload.cleanedCount > 0 {
+                postMacNotification(
+                    body: "Cleaned \(formatBytes(payload.cleanedBytes)) of leftovers from \(names). Open MacSweep to undo."
+                )
+            } else {
+                postMacNotification(body: "Detected deleted app (\(names)). No leftover files were found.")
+            }
         }
+
+        if !dmgs.isEmpty {
+            let verb = (payload.ejectedDmgs ?? false) ? "Ejected and cleaned" : "Cleaned"
+            let dmgNames = dmgs.prefix(2).joined(separator: ", ")
+            let sizePart = (payload.cleanedDmgBytes ?? 0) > 0 ? " (\(formatBytes(payload.cleanedDmgBytes ?? 0)))" : ""
+            let summary = "\(verb) \(dmgNames)\(sizePart). Undoable for 14 days."
+            self.bannerIsError = false
+            self.bannerMessage = summary
+            postMacNotification(body: summary)
+        }
+
         await refreshStatusAndHistory()
+        if !dmgs.isEmpty {
+            self.bannerUndoRunId = self.history?.runs.first(where: { $0.restorableCount > 0 })?.runId
+        }
         await reloadScanQuietly()
     }
 
@@ -823,76 +843,6 @@ final class MacSweepStore: ObservableObject {
         } else {
             showError("Could not empty Finder Trash (check Finder permission or locked files).")
         }
-    }
-
-    func forceQuitAndDeleteApp(named appName: String) async {
-        let lowerTarget = appName.lowercased()
-        let strippedTarget = lowerTarget.hasSuffix(".app") ? String(lowerTarget.dropLast(4)) : lowerTarget
-
-        // 1. Find running processes matching the app name and locate its bundle path.
-        var bundlePath: String?
-        let running = NSWorkspace.shared.runningApplications.filter { app in
-            let loc = (app.localizedName ?? "").lowercased()
-            let urlStem = (app.bundleURL?.deletingPathExtension().lastPathComponent ?? "").lowercased()
-            return loc == strippedTarget || urlStem == strippedTarget
-        }
-        for app in running {
-            if bundlePath == nil, let url = app.bundleURL, url.pathExtension.lowercased() == "app" {
-                bundlePath = url.path
-            }
-            _ = app.terminate()
-        }
-
-        // Wait briefly for graceful quit, then force-terminate if still alive.
-        if !running.isEmpty {
-            try? await Task.sleep(nanoseconds: 900_000_000)
-            for app in running where !app.isTerminated {
-                _ = app.forceTerminate()
-            }
-            try? await Task.sleep(nanoseconds: 500_000_000)
-        }
-
-        // 2. Fall back to standard Applications folders if bundleURL wasn't on the running process.
-        if bundlePath == nil {
-            let home = FileManager.default.homeDirectoryForCurrentUser.path
-            let fileName = appName.lowercased().hasSuffix(".app") ? appName : "\(appName).app"
-            let candidates = ["/Applications/\(fileName)", "\(home)/Applications/\(fileName)"]
-            bundlePath = candidates.first { FileManager.default.fileExists(atPath: $0) }
-        }
-
-        guard let resolvedPath = bundlePath, FileManager.default.fileExists(atPath: resolvedPath) else {
-            postMacNotification(body: "Could not locate \(appName) to delete after quitting.")
-            return
-        }
-
-        // 3. Move the .app to Trash (silent recycle first, then Finder Touch ID fallback for root-owned apps).
-        let appURL = URL(fileURLWithPath: resolvedPath)
-        var trashed: Bool = await withCheckedContinuation { continuation in
-            NSWorkspace.shared.recycle([appURL]) { _, error in
-                continuation.resume(returning: error == nil)
-            }
-        }
-        if !trashed {
-            let gone = await deleteBatchViaFinderPrompt([resolvedPath])
-            trashed = gone.contains(resolvedPath)
-        }
-
-        guard trashed else {
-            postMacNotification(body: "Could not move \(appName) to Trash.")
-            return
-        }
-
-        // 4. Clean its Library + home leftovers automatically.
-        _ = await runCLI([
-            "act",
-            "--path", resolvedPath,
-            "--action", "clean_app_leftovers",
-            "--rule", "unused_app",
-            "--json",
-        ])
-        postMacNotification(body: "Quit and deleted \(appName) plus its leftover files.")
-        await refreshStatusAndHistory()
-        await reloadScanQuietly()
     }
 
     func setScheduleEnabled(_ enabled: Bool) async {

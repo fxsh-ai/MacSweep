@@ -26,7 +26,6 @@ swiftc \
   -framework ApplicationServices \
   -framework UserNotifications \
   "$ROOT_DIR/app/Models.swift" \
-  "$ROOT_DIR/app/FinderWatcher.swift" \
   "$ROOT_DIR/app/Bridge.swift" \
   "$ROOT_DIR/app/Views.swift" \
   "$ROOT_DIR/app/MacSweepApp.swift" \

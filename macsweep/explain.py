@@ -152,6 +152,14 @@ def explain_finding(finding: Finding) -> ItemExplanation:
             risk_level="medium",
         )
 
+    if rule == "installed_app_dmg":
+        return ItemExplanation(
+            display_name=f"Installed DMG: {name}",
+            what_it_is=finding.reason,
+            if_deleted="Safe to quarantine: the app is already installed in Applications and this installer image is no longer needed.",
+            risk_level="low",
+        )
+
     if rule == "removed_app_leftover":
         return ItemExplanation(
             display_name=f"Removed App Leftover: {name}",
